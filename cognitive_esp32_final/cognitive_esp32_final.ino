@@ -46,7 +46,7 @@ const char* API_KEY    = ""; // Optional: match DEVICE_API_KEY env var in Render
 // ── Timing ───────────────────────────────────────────────────────
 #define SAMPLE_RATE_HZ     250
 #define SAMPLE_INTERVAL_US (1000000UL / SAMPLE_RATE_HZ)   // 4000 µs
-#define WIFI_INTERVAL_MS   100
+#define WIFI_INTERVAL_MS   150
 
 // ── Pan-Tompkins Parameters ───────────────────────────────────────
 // MWI window: 180ms × 250Hz = 45 samples (standard PT window)
@@ -354,6 +354,16 @@ void TaskWiFi(void* pv) {
 
     char buf[600];
     int16_t localBatch[ECG_BATCH_MAX];
+    const bool useHttps = (strncmp(SERVER_URL, "https://", 8) == 0);
+    WiFiClientSecure secureClient;
+    if (useHttps) secureClient.setInsecure();
+
+    HTTPClient http;
+    http.setReuse(true);
+    http.setTimeout(4000);
+    bool httpReady = false;
+    int lastHttpCode = 0;
+
     for (;;) {
         if (WiFi.status() == WL_CONNECTED) {
             uint8_t count = 0;
@@ -378,22 +388,31 @@ void TaskWiFi(void* pv) {
                 shared_inst_bpm, shared_avg_bpm,
                 shared_gsr, shared_leads_off ? 1 : 0);
 
-            HTTPClient http;
-            http.setTimeout(3000);
-            if (strncmp(SERVER_URL, "https://", 8) == 0) {
-                WiFiClientSecure secureClient;
-                secureClient.setInsecure();
-                http.begin(secureClient, SERVER_URL);
-            } else {
-                http.begin(SERVER_URL);
+            if (!httpReady) {
+                httpReady = useHttps
+                    ? http.begin(secureClient, SERVER_URL)
+                    : http.begin(SERVER_URL);
             }
-            http.addHeader("Content-Type", "application/json");
-            if (API_KEY[0] != '\0') {
-                http.addHeader("X-API-Key", API_KEY);
+            if (httpReady) {
+                http.addHeader("Content-Type", "application/json");
+                if (API_KEY[0] != '\0') {
+                    http.addHeader("X-API-Key", API_KEY);
+                }
+                int code = http.POST(buf);
+                if (code != lastHttpCode) {
+                    Serial.printf("[HTTP] POST %s -> %d\n", SERVER_URL, code);
+                    lastHttpCode = code;
+                }
+                if (code <= 0) {
+                    http.end();
+                    httpReady = false;
+                }
             }
-            http.POST(buf);
-            http.end();
         } else {
+            if (httpReady) {
+                http.end();
+                httpReady = false;
+            }
             WiFi.reconnect();
         }
         vTaskDelay(WIFI_INTERVAL_MS / portTICK_PERIOD_MS);
@@ -423,7 +442,7 @@ void setup() {
     }
     Serial.println();
 
-    xTaskCreatePinnedToCore(TaskWiFi, "WiFiTask", 8192, NULL, 1, NULL, 0);
+    xTaskCreatePinnedToCore(TaskWiFi, "WiFiTask", 12288, NULL, 1, NULL, 0);
 
     Serial.println("  >> Place electrodes — detecting beats...");
     Serial.println("  ECG,LeadOff,InstBPM,AvgBPM,GSR");
