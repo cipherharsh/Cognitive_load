@@ -86,11 +86,21 @@ else:
     mp_face_mesh = None
     face_mesh    = None
 
-# Blink tracking
-blink_counter    = 0
-frames_closed    = 0
-frames_open      = 0
-is_blink_active  = False
+# Blink & drowsiness tracking
+blink_counter      = 0
+frames_closed      = 0
+frames_open        = 0
+is_blink_active    = False
+_eyes_closed_since = None
+
+
+def _update_fatigue_state(ear):
+    global _eyes_closed_since
+    if 0 < ear < config["EAR_THRESHOLD"]:
+        if _eyes_closed_since is None:
+            _eyes_closed_since = time.time()
+    else:
+        _eyes_closed_since = None
 
 
 def calc_dist(p1, p2):
@@ -114,30 +124,32 @@ def gsr_raw_to_kohm(raw_adc, vcc=3.3, ref_resistor_kohm=10.0):
     return round(max(1.0, min(2000.0, r_skin)), 1)
 
 
-def compute_stress_index(bpm, gsr_raw, moe, cal_bpm=0, cal_gsr=0):
+def compute_stress_index(bpm, gsr_raw, moe, cal_bpm=0, cal_gsr=0, leads_off=0):
     if cal_bpm <= 30 or cal_gsr <= 100:
-        return 0.0, "NO SIGNAL" if bpm <= 0 else "NORMAL"
+        return 0.0, "NO SIGNAL" if (leads_off == 1 or bpm <= 0) else "NORMAL"
+
+    if leads_off == 1 or bpm <= 0:
+        return 0.0, "NO SIGNAL"
 
     base_bpm = cal_bpm
     base_gsr = cal_gsr
 
-    bpm_ratio = bpm / base_bpm if (bpm > 0 and base_bpm > 0) else 1.0
-    if bpm > 0:
-        if bpm_ratio >= 1.10:
-            bpm_score = min(100.0, (bpm_ratio - 1.0) * 200.0)
-            bpm_state = "ELEVATED"
-        elif bpm_ratio <= 0.85:
-            bpm_score = min(100.0, (0.85 - bpm_ratio) * 300.0)
-            bpm_state = "LOW"
-        else:
-            bpm_score = 0.0
-            bpm_state = "NORMAL"
+    bpm_ratio = bpm / base_bpm if base_bpm > 0 else 1.0
+    if bpm_ratio >= 1.10:
+        bpm_score = min(100.0, (bpm_ratio - 1.05) * 220.0)
+        bpm_state = "ELEVATED"
+    elif bpm_ratio >= 1.05:
+        bpm_score = min(100.0, (bpm_ratio - 1.05) * 220.0)
+        bpm_state = "NORMAL"
+    elif bpm_ratio <= 0.85:
+        bpm_score = min(100.0, (0.85 - bpm_ratio) * 300.0)
+        bpm_state = "LOW"
     else:
         bpm_score = 0.0
-        bpm_state = "NO SIGNAL"
+        bpm_state = "NORMAL"
 
     gsr_ratio = gsr_raw / base_gsr if (gsr_raw > 0 and base_gsr > 0) else 1.0
-    gsr_score = max(0.0, min(100.0, (gsr_ratio - 1.0) * 200.0))
+    gsr_score = max(0.0, min(100.0, (gsr_ratio - 1.10) * 150.0))
     moe_score = max(0.0, min(100.0, max(0.0, (moe - 0.5) / 1.5) * 100.0))
 
     stress = (bpm_score * 0.40) + (gsr_score * 0.40) + (moe_score * 0.20)
@@ -234,6 +246,7 @@ def camera_capture_thread():
                         system_metrics["ear"] = round(ear, 3)
                         system_metrics["mar"] = round(mar, 3)
                         system_metrics["moe"] = round(moe, 3)
+                        _update_fatigue_state(ear)
 
                         if ear < config["EAR_THRESHOLD"]:
                             frames_closed += 1
@@ -357,7 +370,12 @@ def record_data():
     global recording, current_session_id, tick_count, system_metrics
 
     while True:
-        if system_metrics['moe'] >= config['MOE_THRESHOLD']:
+        is_yawn_fatigue = system_metrics['moe'] >= config['MOE_THRESHOLD']
+        is_drowsy_eyes = (
+            _eyes_closed_since is not None
+            and (time.time() - _eyes_closed_since) >= 0.8
+        )
+        if is_yawn_fatigue or is_drowsy_eyes:
             system_metrics['fatigue_time'] += 1
 
         if recording and current_session_id:
@@ -507,6 +525,7 @@ def sensor_data():
     if should_auto_start and _active_user_id and not recording and not _manual_session_stop:
         try:
             tick_count = 0; blink_counter = 0; is_blink_active = False
+            _update_fatigue_state(0)
             system_metrics['blinks'] = 0; system_metrics['fatigue_time'] = 0
             ecg_waveform_buffer.clear()
             ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -523,7 +542,8 @@ def sensor_data():
         gsr_raw=raw_gsr,
         moe=system_metrics.get('moe', 0.0),
         cal_bpm=_active_cal_bpm,
-        cal_gsr=_active_cal_gsr
+        cal_gsr=_active_cal_gsr,
+        leads_off=leads_off
     )
     system_metrics['stress_index'] = stress
     system_metrics['bpm_state']    = bpm_state
@@ -531,9 +551,17 @@ def sensor_data():
     return jsonify({"status": "success"}), 200
 
 
-# ─── METRICS ENDPOINT (Dashboard polls every 100ms) ───────────
+# ─── METRICS ENDPOINT (Dashboard polls every 50ms) ───────────
 @app.route('/api/metrics')
 def metrics():
+    global _active_user_id, _active_cal_bpm, _active_cal_gsr
+    if _active_user_id is None and 'user_id' in session:
+        user_data = db.get_user_by_id(session['user_id'])
+        if user_data:
+            _active_user_id = session['user_id']
+            _active_cal_bpm = user_data.get('calibration_bpm', 0) or 0
+            _active_cal_gsr = user_data.get('calibration_gsr', 0) or 0
+
     resp = system_metrics.copy()
     resp['ecg_buffer'] = list(ecg_waveform_buffer)
     ecg_waveform_buffer.clear()
@@ -593,23 +621,43 @@ def session_control():
 
 @app.route('/api/calibrate', methods=['POST'])
 def calibrate():
+    global _active_user_id, _active_cal_bpm, _active_cal_gsr
     data = request.json
     now  = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if 'user_id' in session:
+        cal_bpm = data.get('bpm', 0)
+        cal_gsr = data.get('gsr', 0)
         db.update_calibration(
             session['user_id'],
-            data.get('bpm', 0),
-            data.get('gsr', 0),
+            cal_bpm,
+            cal_gsr,
             data.get('blinks', 0),
             now,
         )
+        _active_user_id = session['user_id']
+        _active_cal_bpm = cal_bpm or 0
+        _active_cal_gsr = cal_gsr or 0
+        stress, bpm_state = compute_stress_index(
+            bpm=system_metrics.get('bpm', 0),
+            gsr_raw=system_metrics.get('gsr', 0),
+            moe=system_metrics.get('moe', 0.0),
+            cal_bpm=_active_cal_bpm,
+            cal_gsr=_active_cal_gsr,
+            leads_off=system_metrics.get('leads_off', 1),
+        )
+        system_metrics['stress_index'] = stress
+        system_metrics['bpm_state'] = bpm_state
     return jsonify({"status": "Calibrated Successfully", "timestamp": now})
 
 
 @app.route('/api/delete_calibration', methods=['POST'])
 def delete_calibration():
+    global _active_cal_bpm, _active_cal_gsr
     if 'user_id' in session:
         db.clear_calibration(session['user_id'])
+        _active_cal_bpm = 0
+        _active_cal_gsr = 0
+        system_metrics['stress_index'] = 0.0
     return jsonify({"status": "Deleted"})
 
 
@@ -662,6 +710,8 @@ def facial_metrics():
     for key in ('ear', 'mar', 'moe'):
         if key in data:
             system_metrics[key] = round(float(data[key]), 3)
+    if 'ear' in data:
+        _update_fatigue_state(system_metrics['ear'])
     if 'blink_delta' in data:
         system_metrics['blinks'] += int(data['blink_delta'])
     elif 'blinks' in data:
@@ -672,6 +722,7 @@ def facial_metrics():
         moe=system_metrics.get('moe', 0.0),
         cal_bpm=_active_cal_bpm,
         cal_gsr=_active_cal_gsr,
+        leads_off=system_metrics.get('leads_off', 1),
     )
     system_metrics['stress_index'] = stress
     system_metrics['bpm_state'] = bpm_state

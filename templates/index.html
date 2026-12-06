@@ -236,7 +236,7 @@
                     <div class="card">
                         <h4>Fatigue Tracker</h4>
                         <div class="val text-purple-600"><span id="m-fatigue">0</span>s</div>
-                        <div class="sub">Total secs MOE &gt; 1.0</div>
+                        <div class="sub">Drowsy eyes or MOE &ge; 1.0</div>
                     </div>
                     <div class="card">
                         <h4>Eye Metrics</h4>
@@ -745,10 +745,15 @@
 
                 if (progress >= 30) {
                     clearInterval(interval);
+                    if (bpmData.length === 0 || gsrData.length === 0) {
+                        document.getElementById('calibrationModal').style.display = 'none';
+                        alert('Calibration failed: No active ECG BPM or GSR signal detected. Connect your sensors and retry.');
+                        return;
+                    }
                     status.innerText = 'Saving baseline...';
-                    const avgBpm = bpmData.length > 0 ? bpmData.reduce((a, b) => a + b, 0) / bpmData.length : 0;
-                    const avgGsr = gsrData.length > 0 ? gsrData.reduce((a, b) => a + b, 0) / gsrData.length : 0;
-                    const finalBlinks = parseInt(document.getElementById('m-blinks').innerText || 0) - initialBlinks;
+                    const avgBpm = bpmData.reduce((a, b) => a + b, 0) / bpmData.length;
+                    const avgGsr = gsrData.reduce((a, b) => a + b, 0) / gsrData.length;
+                    const finalBlinks = Math.max(0, (parseInt(document.getElementById('m-blinks').innerText || 0) - initialBlinks));
                     fetch('/api/calibrate', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ bpm: Math.round(avgBpm), gsr: Math.round(avgGsr), blinks: finalBlinks * 2 })
@@ -829,7 +834,12 @@
         let camError = '';
 
         function dist(a, b) {
-            return Math.hypot(a.x - b.x, a.y - b.y);
+            // Normalize webcam aspect ratio onto a 4:3 reference space so 16:9 cameras
+            // match the backend's EAR_THRESHOLD (0.25) and true mouth-over-eye geometry.
+            const vw = video.videoWidth || 640;
+            const vh = video.videoHeight || 480;
+            const scaleX = (vw / vh) * 0.75;
+            return Math.hypot((a.x - b.x) * scaleX, a.y - b.y);
         }
 
         function getEar(eye, lms) {
@@ -894,6 +904,11 @@
             }
 
             if (video.readyState >= 2) {
+                if (video.videoWidth && video.videoHeight &&
+                    (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight)) {
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                }
                 // Mirror horizontally like OpenCV cv2.flip(frame, 1)
                 ctx.save();
                 ctx.translate(canvas.width, 0);
