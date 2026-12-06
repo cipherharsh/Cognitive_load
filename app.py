@@ -662,7 +662,7 @@ def facial_metrics():
     return jsonify({"status": "success"}), 200
 
 
-@app.route('/health')
+@app.route('/health', methods=['GET', 'HEAD'])
 def health():
     try:
         db.check_health()
@@ -674,6 +674,21 @@ def health():
         "local_camera": ENABLE_LOCAL_CAMERA,
         "db_connected": True,
     })
+
+
+@app.route('/ping', methods=['GET', 'HEAD'])
+def ping():
+    """Lightweight keep-alive endpoint for cron-job.org (keeps Render + Supabase awake)."""
+    db_ok = True
+    try:
+        db.check_health()
+    except Exception:
+        db_ok = False
+    return jsonify({
+        "status": "alive",
+        "db_ok": db_ok,
+        "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+    }), 200
 
 
 @app.route('/video_feed')
