@@ -181,7 +181,7 @@
 
                     {% if user.last_calibration_date == 'Never Calibrated' %}
                     <div class="p-4 border-4 border-black bg-yellow-100 text-center">
-                        <p class="font-bold text-sm mb-2">⚠️ System is not calibrated. Stress index will be 0.</p>
+                        <p class="font-bold text-sm mb-2">⚠️ Not personally calibrated (using default 70 BPM / 2000 GSR baseline).</p>
                         <button onclick="startCalibration()"
                             class="bg-black text-white px-6 py-2 font-bold uppercase hover:bg-gray-800 text-sm">⚙️ Run
                             30s Baseline Calibration</button>
@@ -608,7 +608,7 @@
 
         // ── Fetch Metrics & ECG (50ms Polling Loop) ────────────────────
         let _prevLeadsOff = 1;  // track leads state across metric polls
-        let _metricTick = 0;    // counter for 1Hz UI updates
+        let _metricTick = 0;    // counter for 4Hz cards / 1Hz charts
 
         function fetchMetrics() {
             fetch('/api/metrics').then(r => r.json()).then(d => {
@@ -622,10 +622,9 @@
                     ecgQueue.push(2048, 2048, 2048, 2048, 2048, 2048);
                 }
 
-                // 2. UPDATE HEAVY UI ELEMENTS (1 Hz = 20 ticks @ 50ms)
+                // 2. UPDATE METRIC CARDS (4 Hz = every 250ms) & CHARTS (1 Hz)
                 _metricTick++;
-                if (_metricTick >= 20) {
-                    _metricTick = 0;
+                if (_metricTick % 5 === 0) {
                     latestHudMetrics = d;
 
                     // Lead-off badge
@@ -676,8 +675,12 @@
                     document.getElementById('m-blinks').innerText = d.blinks;
                     document.getElementById('a-moe').innerText = d.moe;
                     document.getElementById('a-blinks').innerText = d.blinks;
+                }
 
-                    // Live charts
+                if (_metricTick >= 20) {
+                    _metricTick = 0;
+
+                    // Live charts (1 Hz)
                     const t = new Date().toLocaleTimeString();
                     liveLabels.push(t); liveMoe.push(d.moe); liveGsr.push(d.gsr); liveFatigue.push(d.fatigue_time);
                     if (liveLabels.length > 60) { liveLabels.shift(); liveMoe.shift(); liveGsr.shift(); liveFatigue.shift(); }
@@ -753,14 +756,14 @@
 
                 if (progress >= 30) {
                     clearInterval(interval);
-                    if (bpmData.length === 0 || gsrData.length === 0) {
+                    if (bpmData.length === 0 && gsrData.length === 0) {
                         document.getElementById('calibrationModal').style.display = 'none';
-                        alert('Calibration failed: No active ECG BPM or GSR signal detected. Connect your sensors and retry.');
+                        alert('Calibration failed: No ECG or GSR sensor signal detected. Connect your sensors and retry.');
                         return;
                     }
                     status.innerText = 'Saving baseline...';
-                    const avgBpm = bpmData.reduce((a, b) => a + b, 0) / bpmData.length;
-                    const avgGsr = gsrData.reduce((a, b) => a + b, 0) / gsrData.length;
+                    const avgBpm = bpmData.length > 0 ? bpmData.reduce((a, b) => a + b, 0) / bpmData.length : 0;
+                    const avgGsr = gsrData.length > 0 ? gsrData.reduce((a, b) => a + b, 0) / gsrData.length : 0;
                     const finalBlinks = Math.max(0, (parseInt(document.getElementById('m-blinks').innerText || 0) - initialBlinks));
                     fetch('/api/calibrate', {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -842,12 +845,10 @@
         let camError = '';
 
         function dist(a, b) {
-            // Normalize webcam aspect ratio onto a 4:3 reference space so 16:9 cameras
-            // match the backend's EAR_THRESHOLD (0.25) and true mouth-over-eye geometry.
+            // Use true pixel dimensions so EAR matches geometric proportions (~0.28-0.34 open)
             const vw = video.videoWidth || 640;
             const vh = video.videoHeight || 480;
-            const scaleX = (vw / vh) * 0.75;
-            return Math.hypot((a.x - b.x) * scaleX, a.y - b.y);
+            return Math.hypot((a.x - b.x) * vw, (a.y - b.y) * vh);
         }
 
         function getEar(eye, lms) {

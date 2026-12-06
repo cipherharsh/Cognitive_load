@@ -88,32 +88,64 @@ else:
     face_mesh    = None
 
 # Blink & drowsiness tracking
-blink_counter      = 0
-frames_closed      = 0
-frames_open        = 0
-is_blink_active    = False
-_eyes_closed_since = None
-_open_ear_baseline = 0.32
+blink_counter       = 0
+frames_closed       = 0
+frames_open         = 0
+is_blink_active     = False
+_eyes_closed_since  = None
+_open_ear_baseline  = 0.30
+_fatigue_accum_sec  = 0.0
+_last_fatigue_ts    = None
 
 
 def _get_ear_threshold():
     # Adapts gently if a user's natural open EAR is wider than average,
     # while preserving 0.25 as the minimum threshold.
-    return max(config["EAR_THRESHOLD"], min(0.33, _open_ear_baseline * 0.78))
+    return max(config["EAR_THRESHOLD"], min(0.32, _open_ear_baseline * 0.78))
 
 
-def _update_fatigue_state(ear):
-    global _eyes_closed_since, _open_ear_baseline
-    if ear <= 0:
-        _eyes_closed_since = None
-        return
-    thresh = _get_ear_threshold()
-    if ear < thresh:
-        if _eyes_closed_since is None:
-            _eyes_closed_since = time.time()
+def _reset_fatigue_state():
+    global _eyes_closed_since, _fatigue_accum_sec, _last_fatigue_ts
+    _eyes_closed_since = None
+    _fatigue_accum_sec = 0.0
+    _last_fatigue_ts = None
+    system_metrics['fatigue_time'] = 0
+    system_metrics['fatigue_active'] = False
+
+
+def _update_fatigue_state(ear, moe=None):
+    global _eyes_closed_since, _open_ear_baseline, _fatigue_accum_sec, _last_fatigue_ts
+    now = time.time()
+    if moe is None:
+        moe = system_metrics.get('moe', 0.0)
+
+    if ear > 0:
+        thresh = _get_ear_threshold()
+        if ear < thresh:
+            if _eyes_closed_since is None:
+                _eyes_closed_since = now
+        else:
+            _eyes_closed_since = None
+            _open_ear_baseline = (_open_ear_baseline * 0.85) + (ear * 0.15)
     else:
         _eyes_closed_since = None
-        _open_ear_baseline = (_open_ear_baseline * 0.85) + (ear * 0.15)
+
+    is_yawn_fatigue = moe >= config["MOE_THRESHOLD"]
+    is_drowsy_eyes = (
+        _eyes_closed_since is not None
+        and (now - _eyes_closed_since) >= 0.6
+    )
+    active = bool(is_yawn_fatigue or is_drowsy_eyes)
+    system_metrics['fatigue_active'] = active
+
+    if active:
+        if _last_fatigue_ts is not None:
+            dt = min(1.5, max(0.0, now - _last_fatigue_ts))
+            _fatigue_accum_sec += dt
+            system_metrics['fatigue_time'] = int(_fatigue_accum_sec)
+        _last_fatigue_ts = now
+    else:
+        _last_fatigue_ts = None
 
 
 def calc_dist(p1, p2):
@@ -138,31 +170,32 @@ def gsr_raw_to_kohm(raw_adc, vcc=3.3, ref_resistor_kohm=10.0):
 
 
 def compute_stress_index(bpm, gsr_raw, moe, cal_bpm=0, cal_gsr=0, leads_off=0):
-    if cal_bpm <= 30 or cal_gsr <= 100:
-        return 0.0, "NO SIGNAL" if (leads_off == 1 or bpm <= 0) else "NORMAL"
+    # Preserve core 40% BPM + 40% GSR + 20% MOE fusion; use personal calibrated
+    # baselines when available, or documented population defaults (70 BPM, 2000 ADC).
+    base_bpm = cal_bpm if cal_bpm > 30 else 70.0
+    base_gsr = cal_gsr if cal_gsr > 100 else 2000.0
 
-    if leads_off == 1 or bpm <= 0:
-        return 0.0, "NO SIGNAL"
-
-    base_bpm = cal_bpm
-    base_gsr = cal_gsr
-
-    bpm_ratio = bpm / base_bpm if base_bpm > 0 else 1.0
-    if bpm_ratio >= 1.10:
-        bpm_score = min(100.0, (bpm_ratio - 1.05) * 220.0)
-        bpm_state = "ELEVATED"
-    elif bpm_ratio >= 1.05:
-        bpm_score = min(100.0, (bpm_ratio - 1.05) * 220.0)
-        bpm_state = "NORMAL"
-    elif bpm_ratio <= 0.85:
-        bpm_score = min(100.0, (0.85 - bpm_ratio) * 300.0)
-        bpm_state = "LOW"
+    if bpm > 0 and leads_off == 0:
+        bpm_ratio = bpm / base_bpm
+        if bpm_ratio >= 1.10:
+            bpm_score = min(100.0, (bpm_ratio - 1.0) * 200.0)
+            bpm_state = "ELEVATED"
+        elif bpm_ratio <= 0.85:
+            bpm_score = min(100.0, (0.85 - bpm_ratio) * 300.0)
+            bpm_state = "LOW"
+        else:
+            bpm_score = 0.0
+            bpm_state = "NORMAL"
     else:
         bpm_score = 0.0
-        bpm_state = "NORMAL"
+        bpm_state = "NO SIGNAL"
 
-    gsr_ratio = gsr_raw / base_gsr if (gsr_raw > 0 and base_gsr > 0) else 1.0
-    gsr_score = max(0.0, min(100.0, (gsr_ratio - 1.10) * 150.0))
+    if gsr_raw > 100 and base_gsr > 0:
+        gsr_ratio = gsr_raw / base_gsr
+        gsr_score = max(0.0, min(100.0, (gsr_ratio - 1.0) * 200.0))
+    else:
+        gsr_score = 0.0
+
     moe_score = max(0.0, min(100.0, max(0.0, (moe - 0.5) / 1.5) * 100.0))
 
     stress = (bpm_score * 0.40) + (gsr_score * 0.40) + (moe_score * 0.20)
@@ -259,7 +292,7 @@ def camera_capture_thread():
                         system_metrics["ear"] = round(ear, 3)
                         system_metrics["mar"] = round(mar, 3)
                         system_metrics["moe"] = round(moe, 3)
-                        _update_fatigue_state(ear)
+                        _update_fatigue_state(ear, moe)
 
                         if ear < config["EAR_THRESHOLD"]:
                             frames_closed += 1
@@ -384,15 +417,7 @@ def record_data():
 
     while True:
         try:
-            is_yawn_fatigue = system_metrics['moe'] >= config['MOE_THRESHOLD']
-            is_drowsy_eyes = (
-                _eyes_closed_since is not None
-                and (time.time() - _eyes_closed_since) >= 0.8
-            )
-            active = bool(is_yawn_fatigue or is_drowsy_eyes)
-            system_metrics['fatigue_active'] = active
-            if active:
-                system_metrics['fatigue_time'] += 1
+            _update_fatigue_state(system_metrics.get('ear', 0.0), system_metrics.get('moe', 0.0))
 
             if recording and current_session_id:
                 try:
@@ -543,8 +568,8 @@ def sensor_data():
     if should_auto_start and _active_user_id and not recording and not _manual_session_stop:
         try:
             tick_count = 0; blink_counter = 0; is_blink_active = False
-            _update_fatigue_state(0)
-            system_metrics['blinks'] = 0; system_metrics['fatigue_time'] = 0
+            _reset_fatigue_state()
+            system_metrics['blinks'] = 0
             ecg_waveform_buffer.clear()
             ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             current_session_id = db.create_session(_active_user_id, ts)
@@ -622,8 +647,8 @@ def session_control():
         blink_counter    = 0
         is_blink_active  = False
         _manual_session_stop = False
-        system_metrics['blinks']       = 0
-        system_metrics['fatigue_time'] = 0
+        _reset_fatigue_state()
+        system_metrics['blinks'] = 0
         ecg_waveform_buffer.clear()
 
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -728,8 +753,8 @@ def facial_metrics():
     for key in ('ear', 'mar', 'moe'):
         if key in data:
             system_metrics[key] = round(float(data[key]), 3)
-    if 'ear' in data:
-        _update_fatigue_state(system_metrics['ear'])
+    if 'ear' in data or 'moe' in data:
+        _update_fatigue_state(system_metrics.get('ear', 0.0), system_metrics.get('moe', 0.0))
     if 'blink_delta' in data:
         system_metrics['blinks'] += int(data['blink_delta'])
     elif 'blinks' in data:
