@@ -67,7 +67,8 @@ system_metrics = {
     "bpm_state": "NO SIGNAL",
     "stress_index": 0,
     "leads_off": 1,
-    "fatigue_time": 0
+    "fatigue_time": 0,
+    "fatigue_active": False
 }
 
 # --- MEDIAPIPE SETUP (local webcam mode only) ---
@@ -92,15 +93,27 @@ frames_closed      = 0
 frames_open        = 0
 is_blink_active    = False
 _eyes_closed_since = None
+_open_ear_baseline = 0.32
+
+
+def _get_ear_threshold():
+    # Adapts gently if a user's natural open EAR is wider than average,
+    # while preserving 0.25 as the minimum threshold.
+    return max(config["EAR_THRESHOLD"], min(0.33, _open_ear_baseline * 0.78))
 
 
 def _update_fatigue_state(ear):
-    global _eyes_closed_since
-    if 0 < ear < config["EAR_THRESHOLD"]:
+    global _eyes_closed_since, _open_ear_baseline
+    if ear <= 0:
+        _eyes_closed_since = None
+        return
+    thresh = _get_ear_threshold()
+    if ear < thresh:
         if _eyes_closed_since is None:
             _eyes_closed_since = time.time()
     else:
         _eyes_closed_since = None
+        _open_ear_baseline = (_open_ear_baseline * 0.85) + (ear * 0.15)
 
 
 def calc_dist(p1, p2):
@@ -370,25 +383,30 @@ def record_data():
     global recording, current_session_id, tick_count, system_metrics
 
     while True:
-        is_yawn_fatigue = system_metrics['moe'] >= config['MOE_THRESHOLD']
-        is_drowsy_eyes = (
-            _eyes_closed_since is not None
-            and (time.time() - _eyes_closed_since) >= 0.8
-        )
-        if is_yawn_fatigue or is_drowsy_eyes:
-            system_metrics['fatigue_time'] += 1
+        try:
+            is_yawn_fatigue = system_metrics['moe'] >= config['MOE_THRESHOLD']
+            is_drowsy_eyes = (
+                _eyes_closed_since is not None
+                and (time.time() - _eyes_closed_since) >= 0.8
+            )
+            active = bool(is_yawn_fatigue or is_drowsy_eyes)
+            system_metrics['fatigue_active'] = active
+            if active:
+                system_metrics['fatigue_time'] += 1
 
-        if recording and current_session_id:
-            try:
-                db.insert_telemetry(
-                    current_session_id, tick_count,
-                    system_metrics['ear'], system_metrics['moe'],
-                    system_metrics['gsr'], system_metrics['ecg'],
-                    system_metrics['bpm'], system_metrics['stress_index']
-                )
-            except db.DBError:
-                pass
-            tick_count += 1
+            if recording and current_session_id:
+                try:
+                    db.insert_telemetry(
+                        current_session_id, tick_count,
+                        system_metrics['ear'], system_metrics['moe'],
+                        system_metrics['gsr'], system_metrics['ecg'],
+                        system_metrics['bpm'], system_metrics['stress_index']
+                    )
+                except db.DBError:
+                    pass
+                tick_count += 1
+        except Exception as exc:
+            print(f"[RECORDER] Loop error: {exc}")
 
         time.sleep(1)
 

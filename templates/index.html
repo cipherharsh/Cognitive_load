@@ -237,6 +237,8 @@
                         <h4>Fatigue Tracker</h4>
                         <div class="val text-purple-600"><span id="m-fatigue">0</span>s</div>
                         <div class="sub">Drowsy eyes or MOE &ge; 1.0</div>
+                        <div id="m-fatigue-state"
+                            class="mt-1 inline-block text-xs font-bold px-2 py-0.5 bg-gray-200 text-gray-700 rounded">ALERT</div>
                     </div>
                     <div class="card">
                         <h4>Eye Metrics</h4>
@@ -663,6 +665,12 @@
                     document.getElementById('m-stress').innerText = d.stress_index + '%';
                     document.getElementById('a-stress').innerText = d.stress_index + '%';
                     document.getElementById('m-fatigue').innerText = d.fatigue_time;
+                    const fatBadge = document.getElementById('m-fatigue-state');
+                    if (fatBadge) {
+                        fatBadge.innerText = d.fatigue_active ? 'FATIGUE DETECTED' : 'ALERT';
+                        fatBadge.style.background = d.fatigue_active ? '#dc2626' : '#16a34a';
+                        fatBadge.style.color = '#fff';
+                    }
                     document.getElementById('m-ear').innerText = d.ear;
                     document.getElementById('m-moe').innerText = d.moe;
                     document.getElementById('m-blinks').innerText = d.blinks;
