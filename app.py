@@ -443,7 +443,12 @@ def dashboard():
     _manual_session_stop = False
     _check_auto_resume   = True
 
-    return render_template('index.html', username=session['username'], user=user_data)
+    return render_template(
+        'index.html',
+        username=session['username'],
+        user=user_data,
+        local_camera=ENABLE_LOCAL_CAMERA,
+    )
 
 
 # ─── SENSOR DATA RECEIVER (ESP32 POSTs here) ───────────────────
@@ -651,14 +656,25 @@ def session_graph(sid):
 
 @app.route('/api/facial_metrics', methods=['POST'])
 def facial_metrics():
-    if not _check_device_key():
+    if 'user_id' not in session and not _check_device_key():
         return jsonify({"status": "unauthorized"}), 401
     data = request.json or {}
     for key in ('ear', 'mar', 'moe'):
         if key in data:
             system_metrics[key] = round(float(data[key]), 3)
-    if 'blinks' in data:
+    if 'blink_delta' in data:
+        system_metrics['blinks'] += int(data['blink_delta'])
+    elif 'blinks' in data:
         system_metrics['blinks'] = int(data['blinks'])
+    stress, bpm_state = compute_stress_index(
+        bpm=system_metrics.get('bpm', 0),
+        gsr_raw=system_metrics.get('gsr', 0),
+        moe=system_metrics.get('moe', 0.0),
+        cal_bpm=_active_cal_bpm,
+        cal_gsr=_active_cal_gsr,
+    )
+    system_metrics['stress_index'] = stress
+    system_metrics['bpm_state'] = bpm_state
     return jsonify({"status": "success"}), 200
 
 

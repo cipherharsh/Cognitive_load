@@ -157,7 +157,12 @@
                 <div class="col-span-2 flex flex-col gap-4">
                     <!-- Video feed -->
                     <div class="border-4 border-black bg-black relative">
+                        {% if local_camera %}
                         <img src="/video_feed" class="w-full" alt="AI Feed">
+                        {% else %}
+                        <video id="cloudCamVideo" autoplay playsinline muted class="hidden"></video>
+                        <canvas id="cloudCamCanvas" width="640" height="480" class="w-full block bg-black"></canvas>
+                        {% endif %}
                         <div id="leadsBadge" class="status-badge leads-off">🔴 LEADS OFF</div>
                     </div>
 
@@ -354,6 +359,9 @@
         let ecgPosPeak = 200;
         let ecgNegPeak = 100;
         let ecgGridCache = {};
+
+        // Latest server metrics snapshot (used by cloud webcam HUD overlay)
+        let latestHudMetrics = { bpm: 0, bpm_state: 'NO SIGNAL', gsr: 0, fatigue_time: 0, blinks: 0 };
 
         // Chart.js instances
         let gsrChart, moeChart, fatigueChart;
@@ -616,6 +624,7 @@
                 _metricTick++;
                 if (_metricTick >= 20) {
                     _metricTick = 0;
+                    latestHudMetrics = d;
 
                     // Lead-off badge
                     const badge = document.getElementById('leadsBadge');
@@ -711,6 +720,7 @@
 
         function toggleMesh() {
             isMeshVisible = !isMeshVisible;
+            window._isMeshVisible = isMeshVisible;
             fetch('/api/toggle_mesh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ show_mesh: isMeshVisible }) });
         }
 
@@ -797,6 +807,205 @@
             });
         }
     </script>
+
+    {% if not local_camera %}
+    <script type="module">
+        // Client-side browser webcam + MediaPipe Face Landmarker for cloud deployments (Render/Railway)
+        const video = document.getElementById('cloudCamVideo');
+        const canvas = document.getElementById('cloudCamCanvas');
+        const ctx = canvas.getContext('2d');
+
+        const LEFT_EYE = [362, 385, 387, 263, 373, 380];
+        const RIGHT_EYE = [33, 160, 158, 133, 153, 144];
+        const EAR_THRESHOLD = 0.25;
+        const CONSECUTIVE_FRAMES = 1;
+        const MIN_OPEN_FRAMES = 3;
+
+        let framesClosed = 0, framesOpen = 0, isBlinkActive = false;
+        let lastEar = 0, lastMar = 0, lastMoe = 0;
+        let lastPostMs = 0, pendingBlinkDelta = 0;
+        let faceLandmarker = null, drawingUtils = null, mpTasks = null;
+        let lastVideoTime = -1;
+        let camError = '';
+
+        function dist(a, b) {
+            return Math.hypot(a.x - b.x, a.y - b.y);
+        }
+
+        function getEar(eye, lms) {
+            const v1 = dist(lms[eye[1]], lms[eye[5]]);
+            const v2 = dist(lms[eye[2]], lms[eye[4]]);
+            const h = dist(lms[eye[0]], lms[eye[3]]);
+            return h > 0 ? (v1 + v2) / (2.0 * h) : 0;
+        }
+
+        function drawHud() {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+            ctx.fillRect(0, 0, canvas.width, 62);
+            ctx.font = 'bold 15px ui-monospace, monospace';
+            const blinksShown = latestHudMetrics.blinks || 0;
+            ctx.fillStyle = '#00ff78';
+            ctx.fillText(` EAR ${lastEar.toFixed(3)}   MOE ${lastMoe.toFixed(3)}   BLINKS ${blinksShown}`, 8, 24);
+
+            const st = latestHudMetrics.bpm_state || 'NO SIGNAL';
+            ctx.fillStyle = st === 'NORMAL' ? '#00dcff' : st === 'ELEVATED' ? '#ff5000' : '#ffb400';
+            ctx.fillText(` BPM ${latestHudMetrics.bpm || 0} [${st}]   GSR ${latestHudMetrics.gsr || 0}   FATIGUE ${latestHudMetrics.fatigue_time || 0}s`, 8, 48);
+
+            if (!faceLandmarker && !camError) {
+                ctx.fillStyle = 'rgba(0,0,0,0.6)';
+                ctx.fillRect(14, canvas.height - 34, 290, 24);
+                ctx.fillStyle = '#00ff88';
+                ctx.font = 'bold 12px ui-monospace, monospace';
+                ctx.fillText('Loading MediaPipe Face Mesh...', 22, canvas.height - 18);
+            }
+        }
+
+        function postFacialMetrics(force = false) {
+            const now = performance.now();
+            if (!force && now - lastPostMs < 200) return;
+            lastPostMs = now;
+            const blinkDelta = pendingBlinkDelta;
+            pendingBlinkDelta = 0;
+            fetch('/api/facial_metrics', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    ear: lastEar,
+                    mar: lastMar,
+                    moe: lastMoe,
+                    blink_delta: blinkDelta
+                })
+            }).catch(() => {});
+        }
+
+        function renderCloudCam() {
+            if (camError) {
+                ctx.fillStyle = '#0a0a0a';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.fillStyle = '#ff5252';
+                ctx.font = 'bold 16px ui-monospace, monospace';
+                ctx.textAlign = 'center';
+                ctx.fillText('WEBCAM UNAVAILABLE', canvas.width / 2, canvas.height / 2 - 10);
+                ctx.fillStyle = '#cccccc';
+                ctx.font = '13px ui-monospace, monospace';
+                ctx.fillText(camError, canvas.width / 2, canvas.height / 2 + 18);
+                ctx.textAlign = 'left';
+                return;
+            }
+
+            if (video.readyState >= 2) {
+                // Mirror horizontally like OpenCV cv2.flip(frame, 1)
+                ctx.save();
+                ctx.translate(canvas.width, 0);
+                ctx.scale(-1, 1);
+                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+                if (faceLandmarker && video.currentTime !== lastVideoTime) {
+                    lastVideoTime = video.currentTime;
+                    const res = faceLandmarker.detectForVideo(video, performance.now());
+                    if (res && res.faceLandmarks && res.faceLandmarks.length > 0) {
+                        const lms = res.faceLandmarks[0];
+                        const ear = (getEar(LEFT_EYE, lms) + getEar(RIGHT_EYE, lms)) / 2.0;
+                        const mouthW = dist(lms[78], lms[308]);
+                        const mar = mouthW > 0 ? dist(lms[13], lms[14]) / mouthW : 0;
+                        const moe = ear > 0 ? mar / ear : 0;
+
+                        lastEar = ear;
+                        lastMar = mar;
+                        lastMoe = moe;
+
+                        let blinkHappened = false;
+                        if (ear < EAR_THRESHOLD) {
+                            framesClosed++;
+                            framesOpen = 0;
+                            if (framesClosed >= CONSECUTIVE_FRAMES && !isBlinkActive) {
+                                isBlinkActive = true;
+                            }
+                        } else {
+                            framesOpen++;
+                            framesClosed = 0;
+                            if (framesOpen >= MIN_OPEN_FRAMES && isBlinkActive) {
+                                isBlinkActive = false;
+                                pendingBlinkDelta++;
+                                blinkHappened = true;
+                            }
+                        }
+                        postFacialMetrics(blinkHappened);
+
+                        if (window._isMeshVisible && drawingUtils && mpTasks) {
+                            drawingUtils.drawConnectors(
+                                lms,
+                                mpTasks.FaceLandmarker.FACE_LANDMARKS_TESSELATION,
+                                { color: '#00ff00', lineWidth: 0.7 }
+                            );
+                            drawingUtils.drawConnectors(
+                                lms,
+                                mpTasks.FaceLandmarker.FACE_LANDMARKS_LIPS,
+                                { color: '#ffffff', lineWidth: 1.2 }
+                            );
+                            drawingUtils.drawConnectors(
+                                lms,
+                                mpTasks.FaceLandmarker.FACE_LANDMARKS_LEFT_EYE,
+                                { color: '#ffffff', lineWidth: 1.2 }
+                            );
+                            drawingUtils.drawConnectors(
+                                lms,
+                                mpTasks.FaceLandmarker.FACE_LANDMARKS_RIGHT_EYE,
+                                { color: '#ffffff', lineWidth: 1.2 }
+                            );
+                        }
+                    }
+                }
+                ctx.restore();
+            }
+            drawHud();
+            requestAnimationFrame(renderCloudCam);
+        }
+
+        async function initCloudCamera() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+                    audio: false
+                });
+                video.srcObject = stream;
+                await video.play();
+            } catch (err) {
+                camError = err && err.message ? err.message : 'Allow browser camera access and reload';
+                renderCloudCam();
+                return;
+            }
+
+            requestAnimationFrame(renderCloudCam);
+
+            try {
+                mpTasks = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+                const vision = await mpTasks.FilesetResolver.forVisionTasks(
+                    'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+                );
+                const modelUrl = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+                try {
+                    faceLandmarker = await mpTasks.FaceLandmarker.createFromOptions(vision, {
+                        baseOptions: { modelAssetPath: modelUrl, delegate: 'GPU' },
+                        runningMode: 'VIDEO',
+                        numFaces: 1
+                    });
+                } catch {
+                    faceLandmarker = await mpTasks.FaceLandmarker.createFromOptions(vision, {
+                        baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' },
+                        runningMode: 'VIDEO',
+                        numFaces: 1
+                    });
+                }
+                drawingUtils = new mpTasks.DrawingUtils(ctx);
+            } catch (err) {
+                console.warn('MediaPipe JS load failed:', err);
+            }
+        }
+
+        initCloudCamera();
+    </script>
+    {% endif %}
 </body>
 
 </html>
