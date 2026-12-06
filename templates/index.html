@@ -1,0 +1,802 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cognitive Analytics | v5 Final</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        body {
+            background: #fff;
+            color: #000;
+            font-family: ui-monospace, monospace;
+        }
+
+        .card {
+            background: #fff;
+            padding: 16px;
+            border: 3px solid #000;
+            box-shadow: 4px 4px 0 #000;
+            text-align: center;
+            margin-bottom: 16px;
+        }
+
+        .card h4 {
+            margin: 0 0 6px;
+            font-weight: 900;
+            text-transform: uppercase;
+            border-bottom: 2px solid #000;
+            padding-bottom: 4px;
+            font-size: .75rem;
+        }
+
+        .val {
+            font-size: 2.4em;
+            font-weight: 900;
+            margin: 6px 0;
+            line-height: 1;
+        }
+
+        .sub {
+            font-size: .65rem;
+            font-weight: 700;
+            color: #666;
+            text-transform: uppercase;
+            margin-top: 2px;
+        }
+
+        .tab-active {
+            background: #000;
+            color: #fff;
+        }
+
+        .hidden {
+            display: none !important;
+        }
+
+        .graph-box {
+            height: 200px;
+            width: 100%;
+        }
+
+        .graph-box-lg {
+            height: 160px;
+            width: 100%;
+        }
+
+        #calibrationModal {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(255, 255, 255, .92);
+            z-index: 9999;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+        }
+
+        .modal-box {
+            background: #fff;
+            padding: 40px;
+            border: 6px solid #000;
+            box-shadow: 10px 10px 0 #000;
+            max-width: 500px;
+            text-align: center;
+        }
+
+        .status-badge {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            padding: 8px 14px;
+            font-weight: 900;
+            font-size: .8rem;
+            border: 2px solid #fff;
+        }
+
+        .leads-off {
+            background: red;
+            color: #fff;
+        }
+
+        .leads-on {
+            background: #00c853;
+            color: #fff;
+        }
+
+        /* ECG waveform canvas */
+        #ecgCanvas {
+            background: #000;
+            display: block;
+            width: 100%;
+            height: 160px;
+        }
+    </style>
+</head>
+
+<body class="p-6 max-w-7xl mx-auto" onload="initSystem()">
+
+    <div id="calibrationModal" style="display:none;">
+        <div class="modal-box">
+            <h2 class="text-3xl font-black uppercase mb-4">Baseline Calibration</h2>
+            <p class="text-sm font-bold mb-6">Sit still, breathe normally for 30 seconds.</p>
+            <div style="width:100%;border:4px solid #000;height:30px;position:relative;">
+                <div id="calBar" style="height:100%;background:#000;width:0%;transition:width 1s linear;"></div>
+            </div>
+            <h3 id="calStatus" class="mt-4 font-bold uppercase tracking-widest">Initializing...</h3>
+        </div>
+    </div>
+
+    <header class="mb-6 border-b-8 border-black pb-4 flex justify-between items-end">
+        <div>
+            <h1 class="text-4xl font-black tracking-tighter uppercase leading-none">COGNITIVE LOAD<br>MONITOR</h1>
+            <p class="text-xs font-bold uppercase mt-1">Operator: <span class="bg-black text-white px-2 italic">{{
+                    username }}</span></p>
+        </div>
+        <nav class="flex border-4 border-black">
+            <button onclick="showView('dashboard')" id="tab-dashboard"
+                class="px-5 py-2 font-bold uppercase tab-active text-sm">Dashboard</button>
+            <button onclick="showView('analytics')" id="tab-analytics"
+                class="px-5 py-2 font-bold uppercase border-l-4 border-black text-sm">Live Analytics</button>
+            <button onclick="showView('history')" id="tab-history"
+                class="px-5 py-2 font-bold uppercase border-l-4 border-black text-sm">History</button>
+            <button onclick="showView('profile')" id="tab-profile"
+                class="px-5 py-2 font-bold uppercase border-l-4 border-black text-sm">Profile</button>
+        </nav>
+    </header>
+
+    <main>
+        <!-- ── DASHBOARD ── -->
+        <div id="view-dashboard">
+            <div class="grid grid-cols-3 gap-6">
+                <!-- Left: Video + controls + charts -->
+                <div class="col-span-2 flex flex-col gap-4">
+                    <!-- Video feed -->
+                    <div class="border-4 border-black bg-black relative">
+                        <img src="/video_feed" class="w-full" alt="AI Feed">
+                        <div id="leadsBadge" class="status-badge leads-off">🔴 LEADS OFF</div>
+                    </div>
+
+                    <!-- Session controls -->
+                    <div class="flex gap-3">
+                        <button onclick="toggleSession()" id="btn-session"
+                            class="flex-1 bg-black text-white py-3 font-bold uppercase hover:bg-gray-800 text-sm">Start
+                            Session</button>
+                        <button onclick="toggleMesh()"
+                            class="flex-1 border-4 border-black py-3 font-bold uppercase hover:bg-gray-100 text-sm">Toggle
+                            Mesh</button>
+                        <a href="/api/export_session"
+                            class="flex-1 bg-black text-white py-3 font-bold uppercase text-center flex items-center justify-center hover:bg-gray-800 text-sm no-underline"
+                            style="text-decoration:none;">Export CSV</a>
+                    </div>
+
+                    {% if user.last_calibration_date == 'Never Calibrated' %}
+                    <div class="p-4 border-4 border-black bg-yellow-100 text-center">
+                        <p class="font-bold text-sm mb-2">⚠️ System is not calibrated. Stress index will be 0.</p>
+                        <button onclick="startCalibration()"
+                            class="bg-black text-white px-6 py-2 font-bold uppercase hover:bg-gray-800 text-sm">⚙️ Run
+                            30s Baseline Calibration</button>
+                    </div>
+                    {% endif %}
+
+                    <!-- ECG Live Waveform -->
+                    <div class="border-4 border-black p-2 bg-black">
+                        <div class="text-white text-xs font-bold mb-1 px-1">📈 LIVE ECG WAVEFORM (AD8232)</div>
+                        <canvas id="ecgCanvas"></canvas>
+                    </div>
+
+                    <!-- GSR + MOE charts side by side -->
+                    <div class="grid grid-cols-2 gap-4">
+                        <div class="border-4 border-black p-3 bg-white" style="height:220px;">
+                            <canvas id="gsrChart"></canvas>
+                        </div>
+                        <div class="border-4 border-black p-3 bg-white" style="height:220px;">
+                            <canvas id="moeChart"></canvas>
+                        </div>
+                    </div>
+
+                    <!-- Fatigue chart -->
+                    <div class="border-4 border-black p-3 bg-white" style="height:200px;">
+                        <canvas id="fatigueChart"></canvas>
+                    </div>
+                </div>
+
+                <!-- Right: Metric cards -->
+                <div>
+                    <div class="card">
+                        <h4>Stress Index</h4>
+                        <div class="val text-orange-600" id="m-stress">0%</div>
+                        <div class="sub">vs calibrated baseline</div>
+                    </div>
+                    <div class="card">
+                        <h4>Heart Rate</h4>
+                        <div class="val text-red-600" id="m-bpm">--</div>
+                        <div class="sub">BPM (median filtered)</div>
+                        <div class="text-sm font-bold mt-1">Inst: <span id="m-inst-bpm" class="text-red-400">--</span>
+                            BPM</div>
+                        <div id="m-bpm-state"
+                            class="mt-1 inline-block text-xs font-bold px-2 py-0.5 bg-gray-200 text-gray-700 rounded">NO
+                            SIGNAL</div>
+                    </div>
+                    <div class="card">
+                        <h4>Skin Conductance (GSR)</h4>
+                        <div class="val text-blue-600" id="m-gsr-kohm">--</div>
+                        <div class="sub">kΩ skin resistance</div>
+                        <div class="text-xs font-bold text-gray-500 mt-1">Raw ADC: <span id="m-gsr-raw">--</span></div>
+                    </div>
+                    <div class="card">
+                        <h4>Fatigue Tracker</h4>
+                        <div class="val text-purple-600"><span id="m-fatigue">0</span>s</div>
+                        <div class="sub">Total secs MOE &gt; 1.0</div>
+                    </div>
+                    <div class="card">
+                        <h4>Eye Metrics</h4>
+                        <div class="text-lg font-black mt-1">EAR: <span id="m-ear">0.00</span></div>
+                        <div class="text-lg font-black mt-1">MOE: <span id="m-moe">0.00</span></div>
+                        <div class="text-lg font-black mt-1">Blinks: <span id="m-blinks">0</span></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ── LIVE ANALYTICS ── -->
+        <div id="view-analytics" class="hidden">
+            <h2 class="text-3xl font-black uppercase mb-6 border-b-4 border-black inline-block">Live Telemetry</h2>
+            <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+                <div class="card">
+                    <h4>Stress</h4>
+                    <div class="val text-orange-600" id="a-stress">0%</div>
+                </div>
+                <div class="card">
+                    <h4>Avg BPM</h4>
+                    <div class="val text-red-600" id="a-bpm">--</div>
+                    <div class="sub">Inst: <span id="a-inst-bpm">--</span></div>
+                </div>
+                <div class="card">
+                    <h4>GSR</h4>
+                    <div class="val text-blue-600" id="a-gsr-kohm">--</div>
+                    <div class="sub">kΩ | Raw: <span id="a-gsr-raw">--</span></div>
+                </div>
+                <div class="card">
+                    <h4>Facial</h4>
+                    <div class="text-xl font-black">MOE: <span id="a-moe">0.00</span></div>
+                    <div class="text-xl font-black">Blinks: <span id="a-blinks">0</span></div>
+                </div>
+            </div>
+            <div class="border-4 border-black p-3 bg-black mb-4" style="height:180px;">
+                <canvas id="ecgCanvas2" style="background:#000;width:100%;height:100%;display:block;"></canvas>
+            </div>
+        </div>
+
+        <!-- ── HISTORY ── -->
+        <div id="view-history" class="hidden">
+            <h2 class="text-3xl font-black uppercase mb-6 border-b-4 border-black inline-block">Session Archives</h2>
+            <div id="sessions-list" class="space-y-3 mb-6 max-h-64 overflow-y-auto border-4 border-black p-4"></div>
+            <div id="graphs-container" class="hidden space-y-6">
+                <div class="border-4 border-black p-3" style="height:220px;"><canvas id="pastChart1"></canvas></div>
+                <div class="border-4 border-black p-3" style="height:220px;"><canvas id="pastChart2"></canvas></div>
+                <div class="border-4 border-black p-3" style="height:220px;"><canvas id="pastChart3"></canvas></div>
+            </div>
+        </div>
+
+        <!-- ── PROFILE ── -->
+        <div id="view-profile" class="hidden">
+            <h2 class="text-3xl font-black uppercase mb-6 border-b-4 border-black inline-block">Operator Profile</h2>
+            <div class="border-4 border-black p-6 max-w-xl">
+                <p class="mb-2"><strong>Operator ID:</strong> {{ username }}</p>
+                <p class="mb-4"><strong>Last Calibration:</strong> {{ user.last_calibration_date }}</p>
+                <h3 class="font-bold uppercase border-b-2 border-black mt-4 mb-2">Saved Baselines</h3>
+                <ul class="list-disc pl-6 font-bold mb-6">
+                    <li>Resting Heart Rate: {{ user.calibration_bpm }} BPM</li>
+                    <li>Resting GSR: {{ user.calibration_gsr }} (raw ADC)</li>
+                    <li>Resting Blink Rate: {{ user.calibration_blinks }} per min</li>
+                </ul>
+
+                <!-- Auto-Record Toggle -->
+                <div class="border-4 border-black p-4 mb-4 bg-gray-50">
+                    <h3 class="font-bold uppercase mb-2">⚙️ Auto-Record Sessions</h3>
+                    <p class="text-sm mb-3 text-gray-600">When ON: sessions start/stop automatically whenever the ECG
+                        leads are connected. Manual start/stop button is hidden.<br>When OFF: use the manual Start/Stop
+                        button on the dashboard.</p>
+                    <div class="flex items-center gap-4">
+                        <button id="autoRecordBtn" onclick="toggleAutoRecord()"
+                            class="px-6 py-2 font-bold uppercase text-white text-sm">Loading...</button>
+                        <span id="autoRecordStatus" class="font-bold text-sm"></span>
+                    </div>
+                </div>
+
+                {% if user.last_calibration_date != 'Never Calibrated' %}
+                <div class="flex gap-4 mb-4">
+                    <button onclick="startCalibration()"
+                        class="bg-black text-white px-4 py-2 font-bold uppercase hover:bg-gray-800 text-sm">⚙️
+                        Recalibrate</button>
+                    <button onclick="deleteCalibration()"
+                        class="bg-red-600 text-white px-4 py-2 font-bold uppercase hover:bg-red-800 text-sm">🗑️ Delete
+                        Baseline</button>
+                </div>
+                {% else %}
+                <div class="flex gap-4 mb-4">
+                    <button onclick="startCalibration()"
+                        class="bg-black text-white px-4 py-2 font-bold uppercase hover:bg-gray-800 text-sm">⚙️
+                        Run Baseline Calibration</button>
+                </div>
+                {% endif %}
+                <hr class="my-4 border-black">
+                <a href="/logout"
+                    class="bg-red-600 text-white px-6 py-3 font-bold uppercase inline-block hover:bg-red-800"
+                    style="text-decoration:none;">🚪 Logout</a>
+            </div>
+        </div>
+    </main>
+
+    <script>
+        // ── State ──────────────────────────────────────────────────────
+        let isRecording = false;
+        let isMeshVisible = false;
+        let pastChart1, pastChart2, pastChart3;
+
+        // Live chart data arrays
+        let liveLabels = [], liveMoe = [], liveGsr = [], liveFatigue = [];
+
+        // ECG waveform canvas rendering (280 points @ 125 Hz ≈ 2.24s = ~3 beats)
+        const ECG_POINTS = 280;
+        let ecgPoints = new Array(ECG_POINTS).fill(2048);
+        let ecgPoints2 = new Array(ECG_POINTS).fill(2048);
+        let ecgCursor = 0;
+        let ecgQueue = [];
+        let ecgLastFrameTs = 0;
+        let ecgSampleAccum = 0;
+        let ecgPlaybackRate = 0.125; // samples per ms (125 Hz nominal)
+        let ecgPosPeak = 200;
+        let ecgNegPeak = 100;
+        let ecgGridCache = {};
+
+        // Chart.js instances
+        let gsrChart, moeChart, fatigueChart;
+
+        // ── Auto-record toggle ─────────────────────────────────────────
+        function getAutoRecord() { return localStorage.getItem('autoRecord') !== 'false'; }
+
+        function applyAutoRecord() {
+            const on = getAutoRecord();
+            const btn = document.getElementById('btn-session');
+            if (btn) btn.style.display = on ? 'none' : '';
+            const ab = document.getElementById('autoRecordBtn');
+            const as = document.getElementById('autoRecordStatus');
+            if (ab) {
+                ab.innerText = on ? 'AUTO ON — Click to Disable' : 'AUTO OFF — Click to Enable';
+                ab.style.background = on ? '#16a34a' : '#dc2626';
+            }
+            if (as) as.innerText = on ? '✅ Sessions start/stop with ECG leads' : '🔲 Manual control active';
+        }
+
+        function toggleAutoRecord() {
+            localStorage.setItem('autoRecord', !getAutoRecord());
+            applyAutoRecord();
+        }
+
+        // ── Init ───────────────────────────────────────────────────────
+        function initSystem() {
+            applyAutoRecord();
+            initCharts();
+            fetchMetrics(); // Starts the 100ms polling loop
+            requestAnimationFrame(ecgAnimLoop); // Smooth 60 FPS phosphor sweep
+            loadSessions();
+
+            // Use beforeunload and unload to capture actual tab closes/navigation
+            // instead of visibilitychange which fires prematurely on tab switches.
+            window.addEventListener('beforeunload', () => {
+                navigator.sendBeacon('/api/close_session', 'close');
+            });
+            window.addEventListener('unload', () => {
+                navigator.sendBeacon('/api/close_session', 'close');
+            });
+        }
+
+        // ── Chart.js Init ──────────────────────────────────────────────
+        function initCharts() {
+            const commonOpts = {
+                responsive: true,
+                maintainAspectRatio: false,
+                animation: false,
+                plugins: { legend: { labels: { font: { family: 'ui-monospace', weight: '700' }, boxWidth: 12 } } },
+                scales: { x: { ticks: { maxTicksLimit: 8 } } }
+            };
+
+            gsrChart = new Chart(document.getElementById('gsrChart'), {
+                type: 'line',
+                data: { labels: liveLabels, datasets: [{ label: 'GSR (Raw ADC)', data: liveGsr, borderColor: '#2563eb', backgroundColor: 'rgba(37,99,235,.15)', fill: true, tension: 0.3, pointRadius: 0 }] },
+                options: commonOpts
+            });
+
+            moeChart = new Chart(document.getElementById('moeChart'), {
+                type: 'line',
+                data: { labels: liveLabels, datasets: [{ label: 'MOE (Fatigue)', data: liveMoe, borderColor: '#ea580c', backgroundColor: 'rgba(234,88,12,.15)', fill: true, tension: 0.3, pointRadius: 0 }] },
+                options: { ...commonOpts, scales: { x: { ticks: { maxTicksLimit: 8 } }, y: { beginAtZero: true } } }
+            });
+
+            fatigueChart = new Chart(document.getElementById('fatigueChart'), {
+                type: 'line',
+                data: { labels: liveLabels, datasets: [{ label: 'Fatigue Accumulation (s)', data: liveFatigue, borderColor: '#dc2626', backgroundColor: 'rgba(220,38,38,.25)', fill: true, stepped: true, pointRadius: 0 }] },
+                options: { ...commonOpts, scales: { x: { ticks: { maxTicksLimit: 8 } }, y: { beginAtZero: true } } }
+            });
+        }
+
+        // ── ECG Canvas Drawing (60 FPS smooth sweep) ───────────────────
+        function getEcgGridCanvas(W, H, dpr) {
+            const key = `${W}x${H}x${dpr}`;
+            if (ecgGridCache[key]) return ecgGridCache[key];
+
+            const off = document.createElement('canvas');
+            off.width = Math.round(W * dpr);
+            off.height = Math.round(H * dpr);
+            const gctx = off.getContext('2d');
+            gctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+            gctx.fillStyle = '#030804';
+            gctx.fillRect(0, 0, W, H);
+
+            // Subtle ambient dark-green monitor glow on the left (matching reference style)
+            const glow = gctx.createRadialGradient(W * 0.22, H * 0.52, 10, W * 0.22, H * 0.52, W * 0.65);
+            glow.addColorStop(0, 'rgba(0, 255, 90, 0.10)');
+            glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            gctx.fillStyle = glow;
+            gctx.fillRect(0, 0, W, H);
+
+            gctx.lineWidth = 1;
+
+            // Minor square grid lines
+            gctx.strokeStyle = 'rgba(0, 220, 90, 0.09)';
+            gctx.beginPath();
+            for (let x = 0; x < W; x += 10) { gctx.moveTo(x, 0); gctx.lineTo(x, H); }
+            for (let y = 0; y < H; y += 10) { gctx.moveTo(0, y); gctx.lineTo(W, y); }
+            gctx.stroke();
+
+            // Major square grid lines (every 5 squares)
+            gctx.strokeStyle = 'rgba(0, 255, 110, 0.22)';
+            gctx.beginPath();
+            for (let x = 0; x < W; x += 50) { gctx.moveTo(x, 0); gctx.lineTo(x, H); }
+            for (let y = 0; y < H; y += 50) { gctx.moveTo(0, y); gctx.lineTo(W, y); }
+            gctx.stroke();
+
+            ecgGridCache[key] = off;
+            return off;
+        }
+
+        function drawECG(canvasId, points, cursor, frac) {
+            const canvas = document.getElementById(canvasId);
+            if (!canvas) return;
+            const W = canvas.clientWidth, H = canvas.clientHeight;
+            if (W === 0 || H === 0) return;
+
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            const targetW = Math.round(W * dpr);
+            const targetH = Math.round(H * dpr);
+            if (canvas.width !== targetW) canvas.width = targetW;
+            if (canvas.height !== targetH) canvas.height = targetH;
+
+            const ctx = canvas.getContext('2d');
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.drawImage(getEcgGridCanvas(W, H, dpr), 0, 0);
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+            // ECG waveform line (smooth neon green monitor trace)
+            ctx.strokeStyle = '#1aff66';
+            ctx.lineWidth = 2.8;
+            ctx.lineJoin = 'round';
+            ctx.lineCap = 'round';
+            ctx.shadowColor = '#00ff66';
+            ctx.shadowBlur = 10;
+
+            const step = W / (ECG_POINTS - 1);
+            // Keep baseline (2048 ADC) anchored at 62% height so tall R-peaks have headroom
+            // and S-dips fit cleanly below without baseline jumping vertically.
+            let maxAbove = 0, maxBelow = 0;
+            for (let i = 0; i < points.length; i++) {
+                const v = points[i];
+                if (v !== null && v !== undefined) {
+                    const d = v - 2048;
+                    if (d > maxAbove) maxAbove = d;
+                    if (-d > maxBelow) maxBelow = -d;
+                }
+            }
+            const targetPos = Math.max(110, maxAbove);
+            const targetNeg = Math.max(60, maxBelow);
+            ecgPosPeak = ecgPosPeak * 0.94 + targetPos * 0.06;
+            ecgNegPeak = ecgNegPeak * 0.94 + targetNeg * 0.06;
+
+            const baselineY = H * 0.62;
+            const scale = Math.min(
+                (H * 0.52) / (ecgPosPeak * 1.12),
+                (H * 0.30) / (ecgNegPeak * 1.12)
+            );
+            const norm = v => {
+                if (v === null || v === undefined) return baselineY;
+                const y = baselineY - (v - 2048) * scale;
+                return Math.max(H * 0.06, Math.min(H * 0.94, y));
+            };
+
+            // Helper: smooth quadratic Bezier spline through sample coordinates
+            const strokeSmoothCoords = coords => {
+                if (coords.length < 2) return;
+                ctx.beginPath();
+                ctx.moveTo(coords[0][0], coords[0][1]);
+                for (let i = 1; i < coords.length - 1; i++) {
+                    const mx = (coords[i][0] + coords[i + 1][0]) * 0.5;
+                    const my = (coords[i][1] + coords[i + 1][1]) * 0.5;
+                    ctx.quadraticCurveTo(coords[i][0], coords[i][1], mx, my);
+                }
+                const last = coords[coords.length - 1];
+                ctx.lineTo(last[0], last[1]);
+                ctx.stroke();
+            };
+
+            // Draw left side of erase bar (fresh trace up to sub-pixel write head)
+            if (cursor > 0) {
+                const leftCoords = [];
+                for (let i = 0; i < cursor; i++) {
+                    leftCoords.push([i * step, norm(points[i])]);
+                }
+                if (ecgQueue.length > 0 && frac > 0) {
+                    const lastY = leftCoords[leftCoords.length - 1][1];
+                    const nextY = norm(ecgQueue[0]);
+                    leftCoords.push([(cursor - 1 + frac) * step, lastY + (nextY - lastY) * frac]);
+                }
+                strokeSmoothCoords(leftCoords);
+            }
+
+            // Draw right side of erase bar (wide clean gap, sharp cutoff, no white dot)
+            const gap = 48;
+            if (cursor + gap < ECG_POINTS - 1) {
+                const rightCoords = [];
+                for (let i = cursor + gap; i < ECG_POINTS; i++) {
+                    rightCoords.push([i * step, norm(points[i])]);
+                }
+                strokeSmoothCoords(rightCoords);
+            }
+
+            ctx.shadowBlur = 0;
+        }
+
+        function ecgAnimLoop(ts) {
+            if (!ecgLastFrameTs) ecgLastFrameTs = ts;
+            const dt = Math.min(40, ts - ecgLastFrameTs);
+            ecgLastFrameTs = ts;
+
+            if (ecgQueue.length > 0) {
+                // Proportional jitter-buffer rate control around 125 Hz (target ~10 queued samples)
+                // Gently slows down when buffer is low and speeds up slightly if it grows,
+                // preventing stop-start stalls between 50-100ms network packets.
+                const err = ecgQueue.length - 10;
+                const targetRate = Math.max(0.085, Math.min(0.185, 0.125 + err * 0.0028));
+                ecgPlaybackRate = ecgPlaybackRate * 0.90 + targetRate * 0.10;
+
+                ecgSampleAccum += dt * ecgPlaybackRate;
+                let n = Math.floor(ecgSampleAccum);
+                ecgSampleAccum -= n;
+                n = Math.min(n, ecgQueue.length);
+
+                for (let i = 0; i < n; i++) {
+                    const p = ecgQueue.shift();
+                    ecgPoints[ecgCursor] = p;
+                    ecgPoints2[ecgCursor] = p;
+                    ecgCursor = (ecgCursor + 1) % ECG_POINTS;
+                }
+            } else {
+                ecgSampleAccum = 0;
+            }
+
+            const frac = ecgQueue.length > 0 ? Math.min(0.99, ecgSampleAccum) : 0;
+            drawECG('ecgCanvas', ecgPoints, ecgCursor, frac);
+            drawECG('ecgCanvas2', ecgPoints2, ecgCursor, frac);
+            requestAnimationFrame(ecgAnimLoop);
+        }
+
+        // ── Fetch Metrics & ECG (50ms Polling Loop) ────────────────────
+        let _prevLeadsOff = 1;  // track leads state across metric polls
+        let _metricTick = 0;    // counter for 1Hz UI updates
+
+        function fetchMetrics() {
+            fetch('/api/metrics').then(r => r.json()).then(d => {
+                // 1. QUEUE ECG SAMPLES FOR SMOOTH 60 FPS RENDERING
+                if (d.ecg_buffer && d.ecg_buffer.length > 0) {
+                    for (let p of d.ecg_buffer) ecgQueue.push(p);
+                    if (ecgQueue.length > 90) {
+                        ecgQueue.splice(0, ecgQueue.length - 25);
+                    }
+                } else if (d.leads_off == 1 && ecgQueue.length < 15) {
+                    ecgQueue.push(2048, 2048, 2048, 2048, 2048, 2048);
+                }
+
+                // 2. UPDATE HEAVY UI ELEMENTS (1 Hz = 20 ticks @ 50ms)
+                _metricTick++;
+                if (_metricTick >= 20) {
+                    _metricTick = 0;
+
+                    // Lead-off badge
+                    const badge = document.getElementById('leadsBadge');
+                    if (d.leads_off == 1) {
+                        badge.className = 'status-badge leads-off';
+                        badge.innerText = '🔴 LEADS OFF';
+                        document.getElementById('m-bpm').innerText = '--';
+                        document.getElementById('m-inst-bpm').innerText = '--';
+                        document.getElementById('a-bpm').innerText = '--';
+                        document.getElementById('a-inst-bpm').innerText = '--';
+                    } else {
+                        badge.className = 'status-badge leads-on';
+                        badge.innerText = '🟢 CONNECTED';
+                        document.getElementById('m-bpm').innerText = d.bpm;
+                        document.getElementById('m-inst-bpm').innerText = d.inst_bpm || '--';
+                        document.getElementById('a-bpm').innerText = d.bpm;
+                        document.getElementById('a-inst-bpm').innerText = d.inst_bpm || '--';
+                    }
+
+                    // BPM state badge
+                    const stateBadge = document.getElementById('m-bpm-state');
+                    if (stateBadge) {
+                        const s = d.bpm_state || 'NO SIGNAL';
+                        stateBadge.innerText = s;
+                        stateBadge.style.background = s === 'ELEVATED' ? '#dc2626' : s === 'LOW' ? '#d97706' : s === 'NORMAL' ? '#16a34a' : '#6b7280';
+                        stateBadge.style.color = '#fff';
+                    }
+
+                    // GSR
+                    document.getElementById('m-gsr-kohm').innerText = d.gsr_kohm + ' kΩ';
+                    document.getElementById('m-gsr-raw').innerText = d.gsr;
+                    document.getElementById('a-gsr-kohm').innerText = d.gsr_kohm + ' kΩ';
+                    document.getElementById('a-gsr-raw').innerText = d.gsr;
+
+                    // Stress & facial
+                    document.getElementById('m-stress').innerText = d.stress_index + '%';
+                    document.getElementById('a-stress').innerText = d.stress_index + '%';
+                    document.getElementById('m-fatigue').innerText = d.fatigue_time;
+                    document.getElementById('m-ear').innerText = d.ear;
+                    document.getElementById('m-moe').innerText = d.moe;
+                    document.getElementById('m-blinks').innerText = d.blinks;
+                    document.getElementById('a-moe').innerText = d.moe;
+                    document.getElementById('a-blinks').innerText = d.blinks;
+
+                    // Live charts
+                    const t = new Date().toLocaleTimeString();
+                    liveLabels.push(t); liveMoe.push(d.moe); liveGsr.push(d.gsr); liveFatigue.push(d.fatigue_time);
+                    if (liveLabels.length > 60) { liveLabels.shift(); liveMoe.shift(); liveGsr.shift(); liveFatigue.shift(); }
+                    gsrChart.update(); moeChart.update(); fatigueChart.update();
+
+                    // Sync session button recording state with auto-record backend state
+                    if (getAutoRecord()) {
+                        const wasRecording = isRecording;
+                        isRecording = (d.leads_off === 0);
+                        // Leads just disconnected → auto-session just ended → refresh archive
+                        if (wasRecording && !isRecording) {
+                            loadSessions();
+                        }
+                    }
+                    _prevLeadsOff = d.leads_off;
+                }
+            }).catch(() => { }).finally(() => {
+                setTimeout(fetchMetrics, 50);
+            });
+        }
+
+        // ── Navigation ──────────────────────────────────────────────────
+        function showView(v) {
+            ['dashboard', 'analytics', 'history', 'profile'].forEach(n => {
+                document.getElementById('view-' + n).classList.add('hidden');
+                document.getElementById('tab-' + n).classList.remove('tab-active');
+            });
+            document.getElementById('view-' + v).classList.remove('hidden');
+            document.getElementById('tab-' + v).classList.add('tab-active');
+            // Always refresh session list when opening history tab
+            if (v === 'history') loadSessions();
+            // Refresh auto-record toggle UI when opening profile tab
+            if (v === 'profile') applyAutoRecord();
+        }
+
+        // ── Session ────────────────────────────────────────────────────
+        function toggleSession() {
+            const action = isRecording ? 'stop' : 'start';
+            fetch('/api/session_control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) })
+                .then(r => r.json()).then(() => {
+                    isRecording = !isRecording;
+                    const btn = document.getElementById('btn-session');
+                    btn.innerText = isRecording ? 'STOP SESSION ■' : 'START SESSION ▶';
+                    btn.style.background = isRecording ? '#dc2626' : '#000';
+                    if (!isRecording) loadSessions();
+                });
+        }
+
+        function toggleMesh() {
+            isMeshVisible = !isMeshVisible;
+            fetch('/api/toggle_mesh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ show_mesh: isMeshVisible }) });
+        }
+
+        // ── Calibration ────────────────────────────────────────────────
+        function startCalibration() {
+            document.getElementById('calibrationModal').style.display = 'flex';
+            let progress = 0;
+            const bpmData = [], gsrData = [];
+            const initialBlinks = parseInt(document.getElementById('m-blinks').innerText) || 0;
+            const bar = document.getElementById('calBar');
+            const status = document.getElementById('calStatus');
+
+            const interval = setInterval(() => {
+                progress++;
+                bar.style.width = ((progress / 30) * 100) + '%';
+                status.innerText = `Recording... ${30 - progress}s remaining`;
+
+                fetch('/api/metrics').then(r => r.json()).then(d => {
+                    if (d.bpm > 0) bpmData.push(d.bpm);
+                    if (d.gsr > 0) gsrData.push(d.gsr);
+                });
+
+                if (progress >= 30) {
+                    clearInterval(interval);
+                    status.innerText = 'Saving baseline...';
+                    const avgBpm = bpmData.length > 0 ? bpmData.reduce((a, b) => a + b, 0) / bpmData.length : 0;
+                    const avgGsr = gsrData.length > 0 ? gsrData.reduce((a, b) => a + b, 0) / gsrData.length : 0;
+                    const finalBlinks = parseInt(document.getElementById('m-blinks').innerText || 0) - initialBlinks;
+                    fetch('/api/calibrate', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ bpm: Math.round(avgBpm), gsr: Math.round(avgGsr), blinks: finalBlinks * 2 })
+                    }).then(() => window.location.reload());
+                }
+            }, 1000);
+        }
+
+        function deleteCalibration() {
+            if (confirm('Delete baseline profile?')) {
+                fetch('/api/delete_calibration', { method: 'POST' }).then(() => window.location.reload());
+            }
+        }
+
+        // ── History ────────────────────────────────────────────────────
+        function loadSessions() {
+            fetch('/api/sessions').then(r => r.json()).then(data => {
+                const list = document.getElementById('sessions-list');
+                list.innerHTML = '';
+                data.forEach(s => {
+                    const el = document.createElement('div');
+                    el.className = 'border-2 border-black p-3 flex justify-between items-center bg-gray-50';
+                    el.innerHTML = `<div><span class="font-bold text-sm">ID: ${s.id}</span> | <span class="text-sm">${s.timestamp}</span> <span class="text-xs bg-black text-white px-1 ml-2">${s.final_status}</span></div>
+                            <button onclick="viewGraph(${s.id})" class="bg-black text-white px-4 py-1 font-bold uppercase hover:bg-gray-800 text-xs">Graph</button>`;
+                    list.appendChild(el);
+                });
+            });
+        }
+
+        function viewGraph(sid) {
+            document.getElementById('graphs-container').classList.remove('hidden');
+            fetch('/api/session_graph/' + sid).then(r => r.json()).then(data => {
+                const labels = data.map(d => d.time_offset + 's');
+                if (pastChart1) { pastChart1.destroy(); pastChart2.destroy(); }
+                if (pastChart3) pastChart3.destroy();
+                const opts = {
+                    responsive: true, maintainAspectRatio: false, animation: false,
+                    plugins: { legend: { labels: { font: { family: 'ui-monospace', weight: '700' }, boxWidth: 12 } } },
+                    scales: { x: { ticks: { maxTicksLimit: 10 } } }
+                };
+                pastChart1 = new Chart(document.getElementById('pastChart1'), {
+                    type: 'line',
+                    data: { labels, datasets: [{ label: 'MOE History', data: data.map(d => d.moe), borderColor: '#ea580c', tension: 0.3, pointRadius: 0 }] },
+                    options: opts
+                });
+                pastChart2 = new Chart(document.getElementById('pastChart2'), {
+                    type: 'line',
+                    data: { labels, datasets: [{ label: 'GSR History (ADC)', data: data.map(d => d.gsr), borderColor: '#2563eb', fill: true, backgroundColor: 'rgba(37,99,235,.1)', tension: 0.3, pointRadius: 0 }] },
+                    options: opts
+                });
+                pastChart3 = new Chart(document.getElementById('pastChart3'), {
+                    type: 'line',
+                    data: { labels, datasets: [{ label: 'BPM History', data: data.map(d => d.bpm), borderColor: '#dc2626', fill: true, backgroundColor: 'rgba(220,38,38,.1)', tension: 0.3, pointRadius: 0 }] },
+                    options: opts
+                });
+            });
+        }
+    </script>
+</body>
+
+</html>

@@ -1,0 +1,3 @@
+-r requirements.txt
+opencv-python
+mediapipe==0.10.9

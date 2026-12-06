@@ -1,0 +1,496 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+// ===========================================================================
+// 1. NETWORK CONFIGURATION (CHANGE THESE)
+// ===========================================================================
+const char* WIFI_SSID = "YOUR_WIFI_NAME";
+const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+// MUST match the IP address of the laptop running your Flask app
+const char* SERVER_URL = "http://192.168.X.X:5000/api/sensor_data"; 
+
+// ===========================================================================
+// 2. HARDWARE PINS
+// ===========================================================================
+static constexpr uint8_t ECG_PIN  = 34;
+static constexpr uint8_t LO_PLUS  = 32;
+static constexpr uint8_t LO_MINUS = 33;
+static constexpr uint8_t GSR_PIN  = 35; // Connect your GSR analog output here
+
+// ===========================================================================
+// 3. DSP & TIMING CONFIGURATION
+// ===========================================================================
+static constexpr uint32_t SAMPLE_RATE_HZ     = 250;
+static constexpr uint32_t SAMPLE_INTERVAL_US = 1000000UL / SAMPLE_RATE_HZ;
+static constexpr uint8_t  MWI_WINDOW     = 45;      
+static constexpr uint8_t  DERIV_LEN      = 5;
+static const    int8_t    DERIV_COEFF[5] = {-1, -2, 0, 2, 1};
+static constexpr float    THRESHOLD_FRAC = 0.35f;   
+static constexpr float    PEAK_DECAY     = 0.992f;  
+static constexpr uint32_t REFRACTORY_MS  = 300;
+static constexpr uint8_t  RR_BUFFER_SIZE = 8;
+
+// ===========================================================================
+// 4. FILTERS (Pan-Tompkins)
+// ===========================================================================
+struct Biquad {
+    float b0, b1, b2, a1, a2, w1, w2;
+    Biquad(float b0, float b1, float b2, float a1, float a2) : b0(b0), b1(b1), b2(b2), a1(a1), a2(a2), w1(0.0f), w2(0.0f) {}
+    float process(float x) {
+        float y = b0 * x + w1;
+        w1 = b1 * x - a1 * y + w2;
+        w2 = b2 * x - a2 * y;
+        return y;
+    }
+};
+static Biquad hpf(0.99556f, -1.99112f, 0.99556f, -1.99112f, 0.99112f);
+static Biquad bq1(0.13072f, 0.0f, -0.13072f, -1.6278f, 0.7386f);
+static Biquad bq2(0.13072f, 0.0f, -0.13072f, -1.8424f, 0.9025f);
+
+// ===========================================================================
+// 5. SHARED MEMORY (Between Cores)
+// ===========================================================================
+volatile int   shared_ecg = 0;
+volatile float shared_inst_bpm = 0.0f;
+volatile float shared_avg_bpm = 0.0f;
+volatile int   shared_gsr = 0;
+volatile bool  shared_leads_off = false;
+
+// ===========================================================================
+// 6. MATH HELPERS
+// ===========================================================================
+static float derivBuf[DERIV_LEN] = {}; static uint8_t derivIdx = 0;
+static float mwiBuf[MWI_WINDOW] = {};  static uint8_t mwiIdx = 0; static float mwiSum = 0.0f;
+static uint32_t rrBuf[RR_BUFFER_SIZE] = {}; static uint8_t rrIdx = 0; static uint8_t rrCount = 0;
+static uint32_t lastBeatMs = 0;
+static float adaptivePeak = 50.0f; static float threshold = 15.0f; static float mwiPeak = 0.0f;
+static bool inCandidate = false;
+
+static float computeDerivative(float x) {
+    derivBuf[derivIdx] = x; derivIdx = (derivIdx + 1) % DERIV_LEN; float out = 0.0f;
+    for (uint8_t i = 0; i < DERIV_LEN; i++) {
+        int8_t idx = (int8_t)derivIdx - (int8_t)DERIV_LEN + (int8_t)i;
+        if (idx < 0) idx += DERIV_LEN;
+        out += (float)DERIV_COEFF[i] * derivBuf[idx];
+    } return out * 0.125f;
+}
+static float updateMWI(float x) {
+    mwiSum -= mwiBuf[mwiIdx]; mwiBuf[mwiIdx] = x; mwiSum += x;
+    mwiIdx = (mwiIdx + 1) % MWI_WINDOW; return mwiSum / (float)MWI_WINDOW;
+}
+static float computeMedianBPM() {
+    if (rrCount == 0) return 0.0f;
+    uint32_t tmp[RR_BUFFER_SIZE]; uint8_t n = min(rrCount, RR_BUFFER_SIZE); memcpy(tmp, rrBuf, n * sizeof(uint32_t));
+    for (uint8_t i = 1; i < n; i++) { uint32_t key = tmp[i]; int8_t j = i - 1; while (j >= 0 && tmp[j] > key) { tmp[j + 1] = tmp[j]; j--; } tmp[j + 1] = key; }
+    uint32_t medianRR = (n % 2 == 0) ? (tmp[n/2 - 1] + tmp[n/2]) / 2 : tmp[n/2];
+    return (medianRR > 0) ? (60000.0f / (float)medianRR) : 0.0f;
+}
+
+// ===========================================================================
+// 7. CORE 0: WIFI DATA TRANSMITTER
+// ===========================================================================
+void TaskWiFi(void *pvParameters) {
+    while(WiFi.status() != WL_CONNECTED) { delay(500); }
+    Serial.println("WiFi Connected!");
+    
+    char jsonPayload[200]; // Increased buffer size to prevent memory overflow
+    HTTPClient http;
+    
+    for (;;) {
+        // Send data roughly 10 times a second
+        if (WiFi.status() == WL_CONNECTED) {
+            snprintf(jsonPayload, sizeof(jsonPayload), "{\"ecg\":%d,\"inst_bpm\":%.1f,\"avg_bpm\":%.1f,\"gsr\":%d,\"leads_off\":%d}", 
+                     shared_ecg, shared_inst_bpm, shared_avg_bpm, shared_gsr, shared_leads_off ? 1 : 0);
+            
+            http.begin(SERVER_URL);
+            http.addHeader("Content-Type", "application/json");
+            http.POST(jsonPayload);
+            http.end();
+        }
+        vTaskDelay(100 / portTICK_PERIOD_MS); // Wait 100ms
+    }
+}
+
+// ===========================================================================
+// 8. SYSTEM SETUP
+// ===========================================================================
+void setup() {
+    Serial.begin(115200);
+    pinMode(LO_PLUS, INPUT); pinMode(LO_MINUS, INPUT);
+    analogReadResolution(12);
+    
+    Serial.print("Connecting to WiFi");
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    
+    // Launch WiFi on Core 0
+    xTaskCreatePinnedToCore(TaskWiFi, "WiFiTask", 8192, NULL, 1, NULL, 0);
+}
+
+// ===========================================================================
+// 9. CORE 1: MEDICAL SENSOR LOOP (250Hz Strict)
+// ===========================================================================
+void loop() {
+    static uint32_t lastSampleUs = micros();
+    uint32_t nowUs = micros();
+    
+    if ((nowUs - lastSampleUs) >= SAMPLE_INTERVAL_US) {
+        lastSampleUs += SAMPLE_INTERVAL_US;
+
+        shared_leads_off = (digitalRead(LO_PLUS) == 1 || digitalRead(LO_MINUS) == 1);
+        shared_ecg = analogRead(ECG_PIN);
+        shared_gsr = analogRead(GSR_PIN);
+
+        if (shared_leads_off) {
+            shared_avg_bpm = 0; 
+            rrCount = 0;
+        } else {
+            // Process the heart wave
+            float x = (float)shared_ecg - 1500.0f; 
+            float integrated = updateMWI(computeDerivative(bq2.process(bq1.process(hpf.process(x)))) * computeDerivative(bq2.process(bq1.process(hpf.process(x)))));
+
+            adaptivePeak *= PEAK_DECAY;
+            if (integrated > adaptivePeak) adaptivePeak = integrated;
+            threshold = THRESHOLD_FRAC * adaptivePeak;
+
+            uint32_t nowMs = millis();
+            bool inRefractory = (nowMs - lastBeatMs) < REFRACTORY_MS;
+
+            if (!inCandidate) {
+                if (!inRefractory && integrated > threshold) { inCandidate = true; mwiPeak = integrated; }
+            } else {
+                if (integrated > mwiPeak) mwiPeak = integrated;
+                if (integrated < threshold) {
+                    inCandidate = false;
+                    if (!inRefractory) {
+                        uint32_t rr = nowMs - lastBeatMs;
+                        float instBPM = 60000.0f / (float)rr;
+                        if (instBPM >= 30.0f && instBPM <= 220.0f) {
+                            shared_inst_bpm = instBPM; rrBuf[rrIdx] = rr; rrIdx = (rrIdx + 1) % RR_BUFFER_SIZE;
+                            if (rrCount < RR_BUFFER_SIZE) rrCount++;
+                            shared_avg_bpm = computeMedianBPM();
+                        }
+                        lastBeatMs = nowMs;
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+
+
+
+
+V2
+
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+// ===========================================================================
+// 1. NETWORK CONFIGURATION (CHANGE THESE)
+// ===========================================================================
+const char* WIFI_SSID = "Sita Ram 1";
+const char* WIFI_PASS = "9819625919";
+// MUST match the IP address of the laptop running your Flask app
+const char* SERVER_URL = "http://192.168.0.145:5000/api/sensor_data"; 
+
+// ===========================================================================
+// 2. HARDWARE PINS
+// ===========================================================================
+static constexpr uint8_t ECG_PIN  = 34;
+static constexpr uint8_t LO_PLUS  = 32;
+static constexpr uint8_t LO_MINUS = 33;
+static constexpr uint8_t GSR_PIN  = 35; // Connect your GSR analog output here
+
+// ===========================================================================
+// 3. DSP & TIMING CONFIGURATION
+// ===========================================================================
+static constexpr uint32_t SAMPLE_RATE_HZ     = 250;
+static constexpr uint32_t SAMPLE_INTERVAL_US = 1000000UL / SAMPLE_RATE_HZ;
+static constexpr uint8_t  MWI_WINDOW     = 45;      
+static constexpr uint8_t  DERIV_LEN      = 5;
+static const    int8_t    DERIV_COEFF[5] = {-1, -2, 0, 2, 1};
+static constexpr float    THRESHOLD_FRAC = 0.35f;   
+static constexpr float    PEAK_DECAY     = 0.992f;  
+static constexpr uint32_t REFRACTORY_MS  = 300;
+static constexpr uint8_t  RR_BUFFER_SIZE = 8;
+
+// ===========================================================================
+// 4. FILTERS (Pan-Tompkins)
+// ===========================================================================
+struct Biquad {
+    float b0, b1, b2, a1, a2, w1, w2;
+    Biquad(float b0, float b1, float b2, float a1, float a2) : b0(b0), b1(b1), b2(b2), a1(a1), a2(a2), w1(0.0f), w2(0.0f) {}
+    float process(float x) {
+        float y = b0 * x + w1;
+        w1 = b1 * x - a1 * y + w2;
+        w2 = b2 * x - a2 * y;
+        return y;
+    }
+};
+static Biquad hpf(0.99556f, -1.99112f, 0.99556f, -1.99112f, 0.99112f);
+static Biquad bq1(0.13072f, 0.0f, -0.13072f, -1.6278f, 0.7386f);
+static Biquad bq2(0.13072f, 0.0f, -0.13072f, -1.8424f, 0.9025f);
+
+// ===========================================================================
+// 5. SHARED MEMORY (Between Cores)
+// ===========================================================================
+volatile int   shared_ecg = 0;
+volatile float shared_inst_bpm = 0.0f;
+volatile float shared_avg_bpm = 0.0f;
+volatile int   shared_gsr = 0;
+volatile bool  shared_leads_off = false;
+
+// ===========================================================================
+// 6. MATH HELPERS
+// ===========================================================================
+static float derivBuf[DERIV_LEN] = {}; static uint8_t derivIdx = 0;
+static float mwiBuf[MWI_WINDOW] = {};  static uint8_t mwiIdx = 0; static float mwiSum = 0.0f;
+static uint32_t rrBuf[RR_BUFFER_SIZE] = {}; static uint8_t rrIdx = 0; static uint8_t rrCount = 0;
+static uint32_t lastBeatMs = 0;
+static float adaptivePeak = 50.0f; static float threshold = 15.0f; static float mwiPeak = 0.0f;
+static bool inCandidate = false;
+
+static float computeDerivative(float x) {
+    derivBuf[derivIdx] = x; derivIdx = (derivIdx + 1) % DERIV_LEN; float out = 0.0f;
+    for (uint8_t i = 0; i < DERIV_LEN; i++) {
+        int8_t idx = (int8_t)derivIdx - (int8_t)DERIV_LEN + (int8_t)i;
+        if (idx < 0) idx += DERIV_LEN;
+        out += (float)DERIV_COEFF[i] * derivBuf[idx];
+    } return out * 0.125f;
+}
+static float updateMWI(float x) {
+    mwiSum -= mwiBuf[mwiIdx]; mwiBuf[mwiIdx] = x; mwiSum += x;
+    mwiIdx = (mwiIdx + 1) % MWI_WINDOW; return mwiSum / (float)MWI_WINDOW;
+}
+static float computeMedianBPM() {
+    if (rrCount == 0) return 0.0f;
+    uint32_t tmp[RR_BUFFER_SIZE]; uint8_t n = min(rrCount, RR_BUFFER_SIZE); memcpy(tmp, rrBuf, n * sizeof(uint32_t));
+    for (uint8_t i = 1; i < n; i++) { uint32_t key = tmp[i]; int8_t j = i - 1; while (j >= 0 && tmp[j] > key) { tmp[j + 1] = tmp[j]; j--; } tmp[j + 1] = key; }
+    uint32_t medianRR = (n % 2 == 0) ? (tmp[n/2 - 1] + tmp[n/2]) / 2 : tmp[n/2];
+    return (medianRR > 0) ? (60000.0f / (float)medianRR) : 0.0f;
+}
+
+// ===========================================================================
+// 7. CORE 0: WIFI DATA TRANSMITTER
+// ===========================================================================
+void TaskWiFi(void *pvParameters) {
+    while(WiFi.status() != WL_CONNECTED) { delay(500); }
+    Serial.println("WiFi Connected!");
+    
+    char jsonPayload[200]; // Increased buffer size to prevent memory overflow
+    HTTPClient http;
+    
+    for (;;) {
+        // Send data roughly 10 times a second
+        if (WiFi.status() == WL_CONNECTED) {
+            snprintf(jsonPayload, sizeof(jsonPayload), "{\"ecg\":%d,\"inst_bpm\":%.1f,\"avg_bpm\":%.1f,\"gsr\":%d,\"leads_off\":%d}", 
+                     shared_ecg, shared_inst_bpm, shared_avg_bpm, shared_gsr, shared_leads_off ? 1 : 0);
+            
+            http.begin(SERVER_URL);
+            http.addHeader("Content-Type", "application/json");
+            http.POST(jsonPayload);
+            http.end();
+        }
+        vTaskDelay(100 / portTICK_PERIOD_MS); // Wait 100ms
+    }
+}
+
+// ===========================================================================
+// 8. SYSTEM SETUP
+// ===========================================================================
+void setup() {
+    Serial.begin(115200);
+    pinMode(LO_PLUS, INPUT); pinMode(LO_MINUS, INPUT);
+    analogReadResolution(12);
+    
+    Serial.print("Connecting to WiFi");
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    
+    // Launch WiFi on Core 0
+    xTaskCreatePinnedToCore(TaskWiFi, "WiFiTask", 8192, NULL, 1, NULL, 0);
+}
+
+// ===========================================================================
+// 9. CORE 1: MEDICAL SENSOR LOOP (250Hz Strict)
+// ===========================================================================
+void loop() {
+    static uint32_t lastSampleUs = micros();
+    uint32_t nowUs = micros();
+    
+    if ((nowUs - lastSampleUs) >= SAMPLE_INTERVAL_US) {
+        lastSampleUs += SAMPLE_INTERVAL_US;
+
+        shared_leads_off = false; // TEMPORARY BYPASS TO FORCE DATA
+        shared_ecg = analogRead(ECG_PIN);
+        shared_gsr = analogRead(GSR_PIN);
+
+        if (shared_leads_off) {
+            shared_avg_bpm = 0; 
+            rrCount = 0;
+        } else {
+            // Process the heart wave
+            float x = (float)shared_ecg - 1500.0f; 
+            float integrated = updateMWI(computeDerivative(bq2.process(bq1.process(hpf.process(x)))) * computeDerivative(bq2.process(bq1.process(hpf.process(x)))));
+
+            adaptivePeak *= PEAK_DECAY;
+            if (integrated > adaptivePeak) adaptivePeak = integrated;
+            threshold = THRESHOLD_FRAC * adaptivePeak;
+
+            uint32_t nowMs = millis();
+            bool inRefractory = (nowMs - lastBeatMs) < REFRACTORY_MS;
+
+            if (!inCandidate) {
+                if (!inRefractory && integrated > threshold) { inCandidate = true; mwiPeak = integrated; }
+            } else {
+                if (integrated > mwiPeak) mwiPeak = integrated;
+                if (integrated < threshold) {
+                    inCandidate = false;
+                    if (!inRefractory) {
+                        uint32_t rr = nowMs - lastBeatMs;
+                        float instBPM = 60000.0f / (float)rr;
+                        if (instBPM >= 30.0f && instBPM <= 220.0f) {
+                            shared_inst_bpm = instBPM; rrBuf[rrIdx] = rr; rrIdx = (rrIdx + 1) % RR_BUFFER_SIZE;
+                            if (rrCount < RR_BUFFER_SIZE) rrCount++;
+                            shared_avg_bpm = computeMedianBPM();
+                        }
+                        lastBeatMs = nowMs;
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+
+Best result of all time when sitting still and little wire issue
+
+#include <Arduino.h>
+
+const uint8_t ECG_PIN = 34;
+const uint8_t LO_PLUS = 32;
+const uint8_t LO_MINUS = 33;
+
+const uint32_t SAMPLE_RATE_HZ = 250;
+const uint32_t SAMPLE_INTERVAL_US = 1000000 / SAMPLE_RATE_HZ;
+
+// Simple 5-15 Hz bandpass (same as before)
+struct Biquad {
+    float b0, b1, b2, a1, a2, w1, w2;
+    Biquad(float b0, float b1, float b2, float a1, float a2)
+        : b0(b0), b1(b1), b2(b2), a1(a1), a2(a2), w1(0), w2(0) {}
+    float process(float x) {
+        float y = b0*x + w1;
+        w1 = b1*x - a1*y + w2;
+        w2 = b2*x - a2*y;
+        return y;
+    }
+};
+Biquad hpf(0.99556, -1.99112, 0.99556, -1.99112, 0.99112);
+Biquad lpf1(0.13072, 0, -0.13072, -1.6278, 0.7386);
+Biquad lpf2(0.13072, 0, -0.13072, -1.8424, 0.9025);
+
+float signal_peak = 50, noise_peak = 20, threshold = 30;
+uint32_t last_beat_ms = 0;
+bool refractory = false, crossing = false;
+float peak_value = 0;
+uint32_t peak_time = 0;
+
+const uint8_t RR_BUFFER_SIZE = 8;
+uint32_t rr_buffer[RR_BUFFER_SIZE] = {0};
+uint8_t rr_index = 0, rr_count = 0;
+float instant_bpm = 0, average_bpm = 0;
+
+float computeMedianBPM() {
+    if (rr_count == 0) return 0;
+    uint32_t sorted[RR_BUFFER_SIZE];
+    uint8_t n = min(rr_count, RR_BUFFER_SIZE);
+    memcpy(sorted, rr_buffer, n * sizeof(uint32_t));
+    for (uint8_t i = 1; i < n; i++) {
+        uint32_t key = sorted[i];
+        int8_t j = i - 1;
+        while (j >= 0 && sorted[j] > key) {
+            sorted[j+1] = sorted[j];
+            j--;
+        }
+        sorted[j+1] = key;
+    }
+    uint32_t median_rr = (n % 2 == 0) ? (sorted[n/2 - 1] + sorted[n/2]) / 2 : sorted[n/2];
+    return (median_rr > 0) ? (60000.0f / median_rr) : 0;
+}
+
+void setup() {
+    Serial.begin(115200);
+    pinMode(LO_PLUS, INPUT);
+    pinMode(LO_MINUS, INPUT);
+    analogReadResolution(12);
+    Serial.println("ECG,PeakFlag,InstBPM,AvgBPM");
+}
+
+void loop() {
+    static uint32_t last_us = micros();
+    uint32_t now_us = micros();
+    if (now_us - last_us >= SAMPLE_INTERVAL_US) {
+        last_us += SAMPLE_INTERVAL_US;
+        bool leads_off = (digitalRead(LO_PLUS) == 1 || digitalRead(LO_MINUS) == 1);
+        int raw = analogRead(ECG_PIN);
+        if (leads_off) {
+            signal_peak = 50; noise_peak = 20; threshold = 30;
+            refractory = crossing = false;
+            rr_count = 0; rr_index = 0; instant_bpm = average_bpm = 0;
+            Serial.print(raw); Serial.print(",0,0.00,0.00\n");
+            return;
+        }
+        float filtered = hpf.process(raw - 2048.0);
+        filtered = lpf1.process(filtered);
+        filtered = lpf2.process(filtered);
+        filtered = filtered * 6.0;   // moderate gain
+
+        if (filtered > signal_peak) signal_peak = filtered;
+        else signal_peak *= 0.995;
+        if (filtered > noise_peak && filtered < 0.5 * signal_peak) noise_peak = filtered;
+        else noise_peak *= 0.98;
+        threshold = noise_peak + 0.15 * (signal_peak - noise_peak);   // higher factor = less sensitive
+
+        uint32_t now_ms = millis();
+        bool detected = false;
+        if (refractory && (now_ms - last_beat_ms) >= 400) refractory = false;   // longer refractory
+
+        if (!refractory) {
+            if (!crossing && filtered > threshold) {
+                crossing = true;
+                peak_value = filtered;
+                peak_time = now_ms;
+            } else if (crossing) {
+                if (filtered > peak_value) { peak_value = filtered; peak_time = now_ms; }
+                if (filtered < threshold && (now_ms - peak_time) > 10) {
+                    crossing = false;
+                    detected = true;
+                    if (last_beat_ms != 0) {
+                        uint32_t rr = now_ms - last_beat_ms;
+                        if (rr >= 200 && rr <= 2000) {
+                            instant_bpm = 60000.0f / rr;
+                            rr_buffer[rr_index] = rr;
+                            rr_index = (rr_index + 1) % RR_BUFFER_SIZE;
+                            if (rr_count < RR_BUFFER_SIZE) rr_count++;
+                            average_bpm = computeMedianBPM();
+                        }
+                    }
+                    last_beat_ms = now_ms;
+                    refractory = true;
+                    signal_peak = 0.6 * peak_value;
+                }
+            }
+        } else crossing = false;
+
+        Serial.print(raw); Serial.print(",");
+        Serial.print(detected ? 1 : 0); Serial.print(",");
+        Serial.print(instant_bpm, 1); Serial.print(",");
+        Serial.println(average_bpm, 1);
+    }
+}

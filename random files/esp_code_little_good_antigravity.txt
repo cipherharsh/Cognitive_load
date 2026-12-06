@@ -1,0 +1,448 @@
+/*
+  ================================================================
+  Cognitive Load Monitor — ESP32 + AD8232 ECG + GSR Sensor
+  v5 FINAL — Production Quality
+  ================================================================
+
+  WIRING:
+    AD8232 GND    → ESP32 GND
+    AD8232 3.3V   → ESP32 3.3V
+    AD8232 OUTPUT → GPIO 34  (ECG analog input, ADC1)
+    AD8232 LO-    → GPIO 33  (lead-off digital input)
+    AD8232 LO+    → GPIO 32  (lead-off digital input)
+    GSR Sensor    → GPIO 35  (GSR analog input, ADC1)
+    GSR GND       → ESP32 GND
+    GSR VCC       → ESP32 3.3V
+
+  ARCHITECTURE:
+    Core 1  → Hardware-timer ISR samples ECG @ 250 Hz
+              Main loop drains buffer, runs peak detection & GSR
+    Core 0  → WiFi task sends JSON to Flask server @ ~10 Hz
+
+  ALGORITHM:
+    - Auto-calibrating threshold (5s startup calibration)
+    - Refractory period + hysteresis for clean peak detection
+    - Median-of-8 RR intervals for robust BPM (outlier resistant)
+    - Exponential moving average on GSR for noise suppression
+    - Lead-off debounce to prevent false disconnections
+    - Graceful WiFi reconnection on dropout
+
+  NOTE: Use GPIO 34, 35 (input-only, no internal pull-up needed)
+        GPIO 32, 33 for LO pins (support INPUT_PULLDOWN)
+  ================================================================
+*/
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+// ================================================================
+// 1. NETWORK CONFIGURATION — CHANGE THESE
+// ================================================================
+const char* WIFI_SSID   = "Sita Ram 1";
+const char* WIFI_PASS   = "9819625919";
+// IP address of the PC running your Flask app (check ipconfig)
+const char* SERVER_URL  = "http://192.168.0.145:5000/api/sensor_data";
+
+// ================================================================
+// 2. HARDWARE PINS
+// ================================================================
+static constexpr uint8_t ECG_PIN   = 34;   // ADC1 Ch6 — input only
+static constexpr uint8_t LO_PLUS   = 32;   // AD8232 LO+
+static constexpr uint8_t LO_MINUS  = 33;   // AD8232 LO-
+static constexpr uint8_t GSR_PIN   = 35;   // ADC1 Ch7 — input only
+
+// ================================================================
+// 3. SAMPLING & TIMING
+// ================================================================
+static constexpr uint32_t SAMPLE_RATE_HZ   = 250;
+static constexpr uint32_t CIRC_BUF_SIZE    = 512;
+static constexpr uint32_t WIFI_INTERVAL_MS = 100;   // 10 Hz send rate
+
+// ================================================================
+// 4. AUTO-CALIBRATION SETTINGS
+// ================================================================
+static constexpr uint32_t CALIB_DURATION_MS = 5000;  // 5s calibration
+static constexpr float    CALIB_RATIO       = 0.80f; // threshold = 80% of peak
+
+// ================================================================
+// 5. PEAK DETECTION SETTINGS
+// ================================================================
+static constexpr uint32_t REFRACTORY_MS    = 350;   // Min ms between beats
+static constexpr uint32_t PEAK_HYSTERESIS  = 300;   // ADC units below threshold to reset
+static constexpr uint32_t MIN_RR_MS        = 220;   // 60000/220 = ~272 BPM max
+static constexpr uint32_t MAX_RR_MS        = 2000;  // 60000/2000 = 30 BPM min
+static constexpr uint8_t  RR_BUF_SIZE      = 8;     // Median over 8 beats
+
+// ================================================================
+// 6. LEAD-OFF DEBOUNCE
+// ================================================================
+static constexpr uint32_t LEADOFF_DEBOUNCE_MS = 80;
+
+// ================================================================
+// 7. GSR SMOOTHING
+// ================================================================
+// EMA alpha: higher = faster response, lower = smoother
+static constexpr float GSR_EMA_ALPHA = 0.05f;
+
+// ================================================================
+// 8. ISR CIRCULAR BUFFER (ECG Samples @ 250 Hz)
+// ================================================================
+hw_timer_t*  sampleTimer = nullptr;
+portMUX_TYPE timerMux    = portMUX_INITIALIZER_UNLOCKED;
+
+volatile uint16_t sampleBuf[CIRC_BUF_SIZE];
+volatile uint32_t sampleHead = 0;
+uint32_t          sampleTail = 0;
+
+void IRAM_ATTR onTimer() {
+    portENTER_CRITICAL_ISR(&timerMux);
+    uint16_t raw = (uint16_t)analogRead(ECG_PIN);
+    uint32_t next = (sampleHead + 1) % CIRC_BUF_SIZE;
+    if (next != sampleTail) {  // Drop sample if buffer full (shouldn't happen)
+        sampleBuf[sampleHead] = raw;
+        sampleHead = next;
+    }
+    portEXIT_CRITICAL_ISR(&timerMux);
+}
+
+// ================================================================
+// 9. SHARED DATA (Core 0 reads, Core 1 writes)
+//    Use volatile for simple types to prevent compiler optimization issues
+// ================================================================
+volatile uint16_t shared_ecg_raw    = 2048; // Latest raw ECG ADC value
+volatile int      shared_avg_bpm    = 0;    // Median-filtered BPM
+volatile int      shared_inst_bpm   = 0;    // Instantaneous BPM (last beat)
+volatile int      shared_gsr        = 0;    // Smoothed GSR ADC value
+volatile bool     shared_leads_off  = true; // Lead-off status
+
+// ================================================================
+// 10. ECG STATE MACHINE
+// ================================================================
+// Auto-calibration
+bool     calibDone    = false;
+uint16_t calibMax     = 0;
+uint16_t calibMin     = 4095;
+uint16_t peakThreshold = 2650;  // fallback before calibration
+uint32_t calibStartMs = 0;
+
+// Peak detection
+bool          abovePeak   = false;
+unsigned long lastPeakMs  = 0;
+
+// BPM calculation (median over RR buffer)
+uint32_t rrBuf[RR_BUF_SIZE] = {0};
+uint8_t  rrIdx   = 0;
+uint8_t  rrCount = 0;
+float    instBPM = 0.0f;
+float    avgBPM  = 0.0f;
+
+// Lead-off debounce
+bool          leadOff         = true;
+bool          loRaw           = true;
+unsigned long loDebounceStart = 0;
+
+// GSR
+float gsrEMA = 2048.0f;  // Start at midscale
+
+// ================================================================
+// 11. HELPER: Compute Median BPM from RR buffer
+// ================================================================
+float computeMedianBPM() {
+    if (rrCount == 0) return 0.0f;
+    uint32_t sorted[RR_BUF_SIZE];
+    uint8_t n = min(rrCount, RR_BUF_SIZE);
+    memcpy(sorted, rrBuf, n * sizeof(uint32_t));
+    // Insertion sort (tiny array, O(n^2) is fine)
+    for (uint8_t i = 1; i < n; i++) {
+        uint32_t key = sorted[i];
+        int8_t j = i - 1;
+        while (j >= 0 && sorted[j] > key) {
+            sorted[j + 1] = sorted[j];
+            j--;
+        }
+        sorted[j + 1] = key;
+    }
+    uint32_t medianRR = (n % 2 == 0)
+        ? (sorted[n / 2 - 1] + sorted[n / 2]) / 2
+        : sorted[n / 2];
+    return (medianRR > 0) ? (60000.0f / (float)medianRR) : 0.0f;
+}
+
+// ================================================================
+// 12. LEAD-OFF UPDATE with Debounce
+// ================================================================
+void updateLeadOff() {
+    bool reading = (digitalRead(LO_PLUS) == HIGH) || (digitalRead(LO_MINUS) == HIGH);
+
+    // Detect change
+    if (reading != loRaw) {
+        loRaw = reading;
+        loDebounceStart = millis();
+    }
+
+    // Commit after debounce period
+    if ((millis() - loDebounceStart) >= LEADOFF_DEBOUNCE_MS) {
+        if (loRaw != leadOff) {
+            leadOff = loRaw;
+            shared_leads_off = leadOff;
+
+            if (leadOff) {
+                Serial.println(">> LEAD OFF — check electrode contact");
+                instBPM = 0; avgBPM = 0;
+                rrCount = 0; rrIdx = 0;
+                abovePeak = false;
+                lastPeakMs = 0;
+                memset(rrBuf, 0, sizeof(rrBuf));
+                shared_avg_bpm = 0;
+                shared_inst_bpm = 0;
+            } else {
+                Serial.println(">> LEAD ON — re-calibrating threshold...");
+                calibDone  = false;
+                calibMax   = 0;
+                calibMin   = 4095;
+                calibStartMs = millis();
+            }
+        }
+    }
+}
+
+// ================================================================
+// 13. AUTO-CALIBRATION
+// ================================================================
+void runCalibration(uint16_t sample) {
+    if (calibDone) return;
+
+    if (sample > calibMax) calibMax = sample;
+    if (sample < calibMin) calibMin = sample;
+
+    if ((millis() - calibStartMs) >= CALIB_DURATION_MS) {
+        calibDone = true;
+
+        if (calibMax > 1500) {
+            peakThreshold = (uint16_t)(calibMax * CALIB_RATIO);
+            Serial.println("============================");
+            Serial.println(" AUTO-CALIBRATION COMPLETE");
+            Serial.printf("  Observed peak  : %d\n", calibMax);
+            Serial.printf("  Observed trough: %d\n", calibMin);
+            Serial.printf("  Set threshold  : %d\n", peakThreshold);
+            Serial.println("============================");
+        } else {
+            // Signal too weak — keep default and warn
+            Serial.println("============================");
+            Serial.println(" CALIBRATION WARNING");
+            Serial.println("  Weak signal — check electrode pads");
+            Serial.printf("  Peak seen: %d (need > 1500)\n", calibMax);
+            Serial.printf("  Using default threshold: %d\n", peakThreshold);
+            Serial.println("============================");
+        }
+    }
+}
+
+// ================================================================
+// 14. PEAK DETECTION & BPM CALCULATION
+// ================================================================
+void detectBPM(uint16_t sample) {
+    if (leadOff || !calibDone) {
+        abovePeak = false;
+        return;
+    }
+
+    unsigned long now = millis();
+
+    // Rising edge: first sample above threshold
+    if (!abovePeak && sample >= peakThreshold) {
+        abovePeak = true;
+        if (lastPeakMs > 0) {
+            unsigned long rr = now - lastPeakMs;
+            if (rr >= MIN_RR_MS && rr <= MAX_RR_MS) {
+                instBPM = 60000.0f / (float)rr;
+                rrBuf[rrIdx % RR_BUF_SIZE] = rr;
+                rrIdx++;
+                if (rrCount < RR_BUF_SIZE) rrCount++;
+                avgBPM = computeMedianBPM();
+                shared_inst_bpm = (int)instBPM;
+                shared_avg_bpm  = (int)avgBPM;
+            }
+        }
+        lastPeakMs = now;
+    }
+    // Falling edge: sample drops below threshold minus hysteresis
+    else if (abovePeak && sample < (peakThreshold - PEAK_HYSTERESIS)) {
+        abovePeak = false;
+    }
+}
+
+// ================================================================
+// 15. GSR PROCESSING
+//     Returns smoothed ADC value (0-4095)
+//     Higher ADC → lower resistance → higher conductance (stress)
+// ================================================================
+void processGSR() {
+    int rawGSR = analogRead(GSR_PIN);
+    // Exponential Moving Average to remove noise
+    gsrEMA = (GSR_EMA_ALPHA * (float)rawGSR) + ((1.0f - GSR_EMA_ALPHA) * gsrEMA);
+    shared_gsr = (int)gsrEMA;
+}
+
+// ================================================================
+// 16. CORE 0: WiFi Transmitter Task
+// ================================================================
+void TaskWiFi(void* pvParameters) {
+    // Wait for WiFi connection
+    while (WiFi.status() != WL_CONNECTED) {
+        vTaskDelay(200 / portTICK_PERIOD_MS);
+    }
+    Serial.print("WiFi connected! IP: ");
+    Serial.println(WiFi.localIP());
+
+    char jsonBuf[256];
+    HTTPClient http;
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+
+    for (;;) {
+        if (WiFi.status() == WL_CONNECTED) {
+            // Build JSON payload with all sensor data
+            snprintf(jsonBuf, sizeof(jsonBuf),
+                "{\"ecg\":%d,\"inst_bpm\":%d,\"avg_bpm\":%d,\"gsr\":%d,\"leads_off\":%d}",
+                (int)shared_ecg_raw,
+                (int)shared_inst_bpm,
+                (int)shared_avg_bpm,
+                (int)shared_gsr,
+                shared_leads_off ? 1 : 0
+            );
+
+            http.begin(SERVER_URL);
+            http.addHeader("Content-Type", "application/json");
+            int httpCode = http.POST(jsonBuf);
+            http.end();
+
+            // Optional: print HTTP errors for debugging
+            if (httpCode < 0) {
+                Serial.printf("[WiFi] POST failed: %s\n", HTTPClient::errorToString(httpCode).c_str());
+            }
+        } else {
+            // Try to reconnect
+            Serial.println("[WiFi] Reconnecting...");
+            WiFi.reconnect();
+        }
+
+        // Precise 100ms delay (10 Hz) using FreeRTOS delay
+        vTaskDelayUntil(&xLastWakeTime, WIFI_INTERVAL_MS / portTICK_PERIOD_MS);
+    }
+}
+
+// ================================================================
+// 17. SETUP
+// ================================================================
+void setup() {
+    Serial.begin(115200);
+    delay(500);
+
+    Serial.println("========================================");
+    Serial.println("  Cognitive Load Monitor v5 FINAL");
+    Serial.println("  ECG: AD8232 + Pan-Tompkins Detection");
+    Serial.println("  GSR: EMA Filtered Raw ADC");
+    Serial.println("========================================");
+    Serial.printf("  Calibrating ECG for %d seconds...\n", CALIB_DURATION_MS / 1000);
+    Serial.println("  >> Place electrodes, stay still! <<");
+    Serial.println("========================================");
+
+    // Configure ADC for best accuracy
+    analogReadResolution(12);       // 12-bit: 0-4095
+    analogSetAttenuation(ADC_11db); // Full 0-3.3V input range
+
+    // Lead-off pins with pull-down (AD8232 outputs HIGH when lead off)
+    pinMode(LO_PLUS,  INPUT_PULLDOWN);
+    pinMode(LO_MINUS, INPUT_PULLDOWN);
+
+    // GSR pin is input-only, no internal pull configuration needed
+    // ECG pin (34) is also input-only
+
+    // Hardware timer for strict 250 Hz ECG sampling
+    // Timer 0, prescaler 80 → 1 MHz tick (1 µs resolution)
+    sampleTimer = timerBegin(0, 80, true);
+    timerAttachInterrupt(sampleTimer, &onTimer, true);
+    timerAlarmWrite(sampleTimer, 1000000UL / SAMPLE_RATE_HZ, true); // 4000 µs = 250 Hz
+    timerAlarmEnable(sampleTimer);
+
+    // Start WiFi (non-blocking)
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    Serial.print("  Connecting to WiFi");
+    for (int i = 0; i < 20 && WiFi.status() != WL_CONNECTED; i++) {
+        delay(500);
+        Serial.print(".");
+    }
+    Serial.println();
+
+    // Launch WiFi task on Core 0 (Main loop runs on Core 1)
+    xTaskCreatePinnedToCore(
+        TaskWiFi,       // Task function
+        "WiFiTask",     // Task name
+        8192,           // Stack size (bytes)
+        nullptr,        // Parameters
+        1,              // Priority (1 = normal)
+        nullptr,        // Task handle
+        0               // Core 0
+    );
+
+    calibStartMs = millis();
+    Serial.println("  System ready — ECG:BPM output format");
+    Serial.println("ECG,LeadOff,InstBPM,AvgBPM,GSR");
+}
+
+// ================================================================
+// 18. MAIN LOOP — Core 1: Sensor Processing @ 250 Hz
+// ================================================================
+void loop() {
+    // Update lead-off status (debounced)
+    updateLeadOff();
+
+    // Drain the ISR sample buffer (process all queued ECG samples)
+    while (sampleTail != sampleHead) {
+        uint16_t sample = sampleBuf[sampleTail];
+        sampleTail = (sampleTail + 1) % CIRC_BUF_SIZE;
+
+        shared_ecg_raw = sample;  // Update latest ECG value for WiFi
+
+        runCalibration(sample);   // Auto-calibrate for first 5 seconds
+        detectBPM(sample);        // Pan-Tompkins-inspired peak detection
+    }
+
+    // GSR is slower, read every loop iteration (will be EMA filtered)
+    processGSR();
+
+    // Serial output for debugging @ ~10 Hz (every 100 ms)
+    static unsigned long lastPrint = 0;
+    unsigned long now = millis();
+    if (now - lastPrint >= 100) {
+        lastPrint = now;
+        Serial.printf("%d,%d,%d,%d,%d\n",
+            (int)shared_ecg_raw,
+            shared_leads_off ? 1 : 0,
+            (int)shared_inst_bpm,
+            (int)shared_avg_bpm,
+            (int)shared_gsr
+        );
+    }
+
+    // Diagnostic every 5 seconds
+    static unsigned long lastDiag = 0;
+    if (now - lastDiag >= 5000) {
+        lastDiag = now;
+        Serial.println("----------------------------");
+        if (!calibDone) {
+            unsigned long remaining = (CALIB_DURATION_MS - (now - calibStartMs)) / 1000;
+            Serial.printf("  CALIBRATING... %lus left | Peak so far: %d\n", remaining, calibMax);
+        } else {
+            Serial.printf("  Lead     : %s\n", leadOff ? "OFF" : "ON");
+            Serial.printf("  ECG ADC  : %d\n", (int)shared_ecg_raw);
+            Serial.printf("  Threshold: %d\n", peakThreshold);
+            Serial.printf("  Inst BPM : %.1f\n", instBPM);
+            Serial.printf("  Avg BPM  : %.1f\n", avgBPM);
+            Serial.printf("  GSR (EMA): %d\n", (int)gsrEMA);
+            Serial.printf("  WiFi IP  : %s\n", WiFi.localIP().toString().c_str());
+        }
+        Serial.println("----------------------------");
+    }
+}
